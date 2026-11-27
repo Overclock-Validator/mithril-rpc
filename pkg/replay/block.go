@@ -5384,6 +5384,22 @@ func processBlockWithResults(
 	}
 	slotCtx.NumSignatures = executionPlan.processedSignatures
 	metrics.GlobalBlockReplay.SlotCtxSetup.AddTimingSince(slotCtxSetupStart)
+	// A cone replay executes only the transactions one target depends on.
+	// Address lookups are resolved by now, which choosing them needs.
+	var cone *blockCone
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		if !block.PrivateReplay {
+			return nil, errors.New("a cone replay must be a private replay")
+		}
+		cone = use.cone
+		only := cone.choose(block.Transactions, use.hints)
+		if only == nil {
+			return nil, errNoCone
+		}
+		for idx := range executionPlan.execute {
+			executionPlan.execute[idx] = executionPlan.execute[idx] && only[idx]
+		}
+	}
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	var totalComputeUnitsConsumed uint64
 	start = time.Now()
@@ -5410,6 +5426,13 @@ func processBlockWithResults(
 	}
 	metadata.finishGroup(groupMetadata)
 	slotCtx.TotalComputeUnitsConsumed = totalComputeUnitsConsumed
+	if cone != nil {
+		// The block is not finished: no end-of-block phase, bank hash or
+		// publication. The bank is only good for reading what the cone left.
+		exec.sigverifyWg.Wait()
+		metadata.sealPartial(block)
+		return slotCtx, nil
+	}
 
 	exec.txFeeAccumulator = txFeeAccumulator
 	exec.totalCU = totalComputeUnitsConsumed

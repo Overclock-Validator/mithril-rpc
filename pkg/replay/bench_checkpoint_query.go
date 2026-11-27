@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -24,6 +25,10 @@ import (
 // compared with what the node's replay recorded for that transaction (failed
 // or not, compute consumed) when replay hints are on.
 // MITHRIL_BENCH_CHECKPOINT_QUERY_NOHINTS=1 runs the queries without hints.
+// With kept folds, MITHRIL_BENCH_CHECKPOINT_QUERY_WHOLE=1 executes each
+// target's whole block instead of its cone, and
+// MITHRIL_BENCH_CHECKPOINT_QUERY_CONECHECK=1 asks every cone answer again
+// from the whole block (untimed) and compares the two in full.
 func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, persisted *state.MithrilState) (wait func()) {
 	spec := os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY")
 	if spec == "" || db == nil || persisted == nil {
@@ -45,6 +50,8 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 	// MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP=<n> keeps the n most recently
 	// queried folds replayed in memory.
 	querier.KeepFolds, _ = strconv.Atoi(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP"))
+	querier.WholeBlocks = os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_WHOLE") == "1"
+	coneCheck := os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_CONECHECK") == "1" && !querier.WholeBlocks
 	var keptBytes uint64
 	finished := make(chan struct{})
 	go func() {
@@ -54,9 +61,13 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			blocks               int
 			total, setup, replay time.Duration
 			kept, built          bool
+			cone                 bool
+			executed, skipped    int
+			blockTxs             int
 		}
 		var answers []answer
 		var failures, wrong, checked, fellBack, failedTargets int
+		var coneFellBack, coneCompared, coneDiffer int
 		defer func() {
 			// Where the memory is once the run is over: what the heap holds
 			// before and after a forced collection, and what the process has
@@ -109,6 +120,28 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 						mlog.Log.Infof("bench checkpoint query: %d queries %s: wait ms median %.1f p90 %.1f max %.1f min %.1f",
 							len(answers), group.name, at(total, 0.5), at(total, 0.9), at(total, 1), at(total, 0))
 					}
+				}
+				answers = nil
+				for _, a := range all {
+					if a.cone {
+						answers = append(answers, a)
+					}
+				}
+				if len(answers) > 0 {
+					executed := func(a answer) float64 { return float64(a.executed) }
+					skipped := func(a answer) float64 { return float64(a.skipped) }
+					share := func(a answer) float64 { return 100 * float64(a.executed+a.skipped) / float64(max(1, a.blockTxs)) }
+					mlog.Log.Infof("bench checkpoint query cone: %d answers from the target's cone alone, %d cone attempts fell back to the whole block; transactions executed median %.0f p90 %.0f max %.0f; recorded failures in the cone (fee only) median %.0f p90 %.0f max %.0f; cone as a share of the block's transactions median %.1f%% p90 %.1f%% max %.1f%%; wait ms median %.2f p90 %.2f max %.2f min %.2f; replay ms median %.2f p90 %.2f",
+						len(answers), coneFellBack,
+						at(executed, 0.5), at(executed, 0.9), at(executed, 1), at(skipped, 0.5), at(skipped, 0.9), at(skipped, 1),
+						at(share, 0.5), at(share, 0.9), at(share, 1),
+						at(total, 0.5), at(total, 0.9), at(total, 1), at(total, 0),
+						at(func(a answer) float64 { return float64(a.replay) / 1e6 }, 0.5), at(func(a answer) float64 { return float64(a.replay) / 1e6 }, 0.9))
+				} else {
+					mlog.Log.Infof("bench checkpoint query cone: no answer came from a cone, %d cone attempts fell back to the whole block", coneFellBack)
+				}
+				if coneCheck {
+					mlog.Log.Infof("bench checkpoint query cone check: %d cone answers asked again from the whole block, %d differ", coneCompared, coneDiffer)
 				}
 				answers = all
 				mlog.Log.Infof("bench checkpoint query: keeping %d folds, about %.2f GiB each", querier.KeepFolds, float64(keptBytes)/(1<<30))
@@ -194,7 +227,32 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				}
 				continue
 			}
-			answers = append(answers, answer{result.BlocksReplayed, result.Total, result.Setup, result.Replay, result.FromKeptFold, result.BuiltFold})
+			answers = append(answers, answer{result.BlocksReplayed, result.Total, result.Setup, result.Replay, result.FromKeptFold, result.BuiltFold,
+				result.FromCone, result.ConeExecuted, result.ConeSkipped, result.BlockTransactions})
+			if result.ConeFellBack {
+				coneFellBack++
+				if coneFellBack <= 5 {
+					mlog.Log.Infof("bench checkpoint query cone: slot %d %s: the cone did not reproduce the recorded state; answered from the whole block", slot, target.Signatures[0])
+				}
+			}
+			if coneCheck && result.FromCone {
+				querier.WholeBlocks = true
+				whole, wholeErr := querier.ReplayTransaction(ctx, slot, target.Signatures[0])
+				querier.WholeBlocks = false
+				if wholeErr == nil {
+					coneCompared++
+					if !sameTransactionAnswer(result, whole) {
+						coneDiffer++
+						if coneDiffer <= 5 {
+							mlog.Log.Infof("bench checkpoint query cone check: slot %d %s: cone answer (fee %d, %d CU, error %s, %d log lines) differs from the whole block's (fee %d, %d CU, error %s, %d log lines)",
+								slot, target.Signatures[0], result.Fee, result.ComputeUnitsConsumed, string(result.Error), len(result.LogMessages),
+								whole.Fee, whole.ComputeUnitsConsumed, string(whole.Error), len(whole.LogMessages))
+						}
+					}
+				} else if ctx.Err() == nil {
+					failures++
+				}
+			}
 			keptBytes = max(keptBytes, result.KeptFoldBytes)
 			if result.FellBack {
 				fellBack++
@@ -224,4 +282,12 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		}
 	}()
 	return func() { <-finished }
+}
+
+// sameTransactionAnswer compares everything two replays report a transaction
+// did.
+func sameTransactionAnswer(a, b *TransactionReplay) bool {
+	return a.Fee == b.Fee && a.ComputeUnitsConsumed == b.ComputeUnitsConsumed && string(a.Error) == string(b.Error) &&
+		reflect.DeepEqual(a.AccountKeys, b.AccountKeys) && reflect.DeepEqual(a.PreBalances, b.PreBalances) && reflect.DeepEqual(a.PostBalances, b.PostBalances) &&
+		reflect.DeepEqual(a.LogMessages, b.LogMessages) && reflect.DeepEqual(a.InnerInstructions, b.InnerInstructions) && reflect.DeepEqual(a.ReturnData, b.ReturnData)
 }

@@ -1,0 +1,251 @@
+package replay
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/gagliardetto/solana-go"
+)
+
+// Cone replay: answering for one transaction by executing only the
+// transactions of its block that it depends on.
+//
+// A transaction's result is a function of the accounts it reads as they stand
+// when it runs. Those were last written either before the block (the state
+// the caller already has) or by earlier transactions of the block. The cone
+// of a target is the target, the earlier transactions that wrote an account
+// it reads, the ones that wrote what those read, and so on. Everything else
+// in the block is left out, and so are the end-of-block phases: no fees are
+// distributed, no bank hash is computed and nothing is added to the tail.
+//
+// What each transaction wrote comes from this node's stored hints for the
+// block, so a cone exists only for a block that has them, and only for a
+// target that has one. Without a bank hash to compare, the run is checked
+// against what the node recorded instead:
+//
+//   - every executed transaction must fail or succeed as its hint says, use
+//     the compute its hint says, and change no account its hint does not list
+//     (hintUse.strict);
+//   - every account the target wrote that no later transaction of the block
+//     writes must end up byte for byte as the caller's kept state has it after
+//     the block.
+//
+// The second check is what catches a dependency the account lists do not show
+// (a program's code changed earlier in the block, for instance). On any
+// disagreement the caller replays the whole block.
+
+var (
+	// errNoCone means the block or the target has no stored hint to build a
+	// cone from.
+	errNoCone = errors.New("no stored hints to select the transaction's cone")
+	// errConeDisagrees means a cone replay did not reproduce what the node
+	// recorded for the target.
+	errConeDisagrees = errors.New("a cone replay did not match the recorded state")
+)
+
+// blockCone selects and afterwards checks one target's cone.
+type blockCone struct {
+	target solana.Signature
+
+	// Set by choose.
+	index    int
+	executed int // transactions executed in full, the target included
+	skipped  int // recorded failures in the cone: only their fee is applied
+	// final lists the accounts the target wrote that no later transaction of
+	// the block writes.
+	final []solana.PublicKey
+}
+
+// coneWrites returns the accounts a transaction really writes, by its hint.
+// all is set when it must be taken to write every writable account it names.
+func coneWrites(tx *solana.Transaction, hint txHint, known bool, visit func(solana.PublicKey)) (all bool) {
+	keys := tx.Message.AccountKeys
+	if len(keys) == 0 {
+		return false
+	}
+	if known && hint.failed {
+		nonce, isNonce, resolved := advancedNonce(tx)
+		if resolved {
+			visit(keys[0])
+			if isNonce {
+				visit(nonce)
+			}
+			return false
+		}
+	}
+	if known && !hint.failed {
+		visit(keys[0])
+		for _, key := range hint.touched {
+			visit(key)
+		}
+		return false
+	}
+	for _, access := range plannerAccountsFromMessage(&tx.Message).writable() {
+		visit(access.publicKey)
+	}
+	return true
+}
+
+// choose marks the transactions of the block to execute for the target, or
+// returns nil when there is nothing to build a cone from. txs must have their
+// address lookups resolved.
+func (cone *blockCone) choose(txs []*solana.Transaction, hints *blockHints) []bool {
+	if hints == nil {
+		return nil
+	}
+	cone.index = -1
+	for i, tx := range txs {
+		if tx != nil && len(tx.Signatures) > 0 && tx.Signatures[0] == cone.target {
+			cone.index = i
+			break
+		}
+	}
+	if cone.index < 0 {
+		return nil
+	}
+	target := txs[cone.index]
+	targetHint, known := hints.bySig[cone.target]
+	if !known || len(target.Message.AccountKeys) == 0 {
+		return nil
+	}
+
+	// Accounts the target wrote that nothing later in the block writes.
+	later := make(map[solana.PublicKey]struct{})
+	for _, tx := range txs[cone.index+1:] {
+		if tx == nil || len(tx.Signatures) == 0 {
+			continue
+		}
+		hint, known := hints.bySig[tx.Signatures[0]]
+		coneWrites(tx, hint, known, func(key solana.PublicKey) { later[key] = struct{}{} })
+	}
+	cone.final = cone.final[:0]
+	coneWrites(target, targetHint, true, func(key solana.PublicKey) {
+		if _, rewritten := later[key]; !rewritten {
+			cone.final = append(cone.final, key)
+		}
+	})
+
+	// Walk back from the target. need holds every account a chosen
+	// transaction reads; an earlier transaction that writes one of them is
+	// chosen too. A chosen transaction names every account it writes among
+	// the ones it reads, so the earlier writers of those follow by the same
+	// rule.
+	mask := make([]bool, len(txs))
+	mask[cone.index] = true
+	cone.executed, cone.skipped = 1, 0
+	need := make(map[solana.PublicKey]struct{}, 4*len(target.Message.AccountKeys))
+	for _, key := range target.Message.AccountKeys {
+		need[key] = struct{}{}
+	}
+	for i := cone.index - 1; i >= 0; i-- {
+		tx := txs[i]
+		if tx == nil || len(tx.Signatures) == 0 || len(tx.Message.AccountKeys) == 0 {
+			continue
+		}
+		hint, known := hints.bySig[tx.Signatures[0]]
+		chosen := false
+		all := coneWrites(tx, hint, known, func(key solana.PublicKey) {
+			if _, needed := need[key]; needed {
+				chosen = true
+			}
+		})
+		if !chosen {
+			continue
+		}
+		mask[i] = true
+		if known && hint.failed && !all {
+			// Not executed: only its fee and nonce move, so those accounts
+			// are all it reads.
+			cone.skipped++
+			coneWrites(tx, hint, known, func(key solana.PublicKey) { need[key] = struct{}{} })
+			continue
+		}
+		cone.executed++
+		for _, key := range tx.Message.AccountKeys {
+			need[key] = struct{}{}
+		}
+	}
+	return mask
+}
+
+// sameAccountState reports whether two versions of an account hold the same
+// balance, owner, flag and data. Two closed accounts are the same.
+func sameAccountState(a, b *accounts.Account) bool {
+	aGone, bGone := a == nil || a.Lamports == 0, b == nil || b.Lamports == 0
+	if aGone || bGone {
+		return aGone == bGone
+	}
+	return a.Lamports == b.Lamports && a.Owner == b.Owner && a.Executable == b.Executable && bytes.Equal(a.Data, b.Data)
+}
+
+// check compares the accounts the target left with what the kept replay holds
+// for them after the block.
+func (cone *blockCone) check(slotCtx *sealevel.SlotCtx, kept *checkpointTail, slot uint64) error {
+	for _, key := range cone.final {
+		recorded, changed := kept.versionAtSlot(key, slot)
+		if !changed {
+			return fmt.Errorf("%w: %s has no recorded change at slot %d", errConeDisagrees, key, slot)
+		}
+		got, err := slotCtx.GetAccountShared(key)
+		if err != nil {
+			got = nil
+		}
+		if !sameAccountState(got, recorded) {
+			return fmt.Errorf("%w: %s at slot %d", errConeDisagrees, key, slot)
+		}
+	}
+	return nil
+}
+
+// versionAtSlot returns the version the kept replay's block at slot wrote.
+func (t *checkpointTail) versionAtSlot(key solana.PublicKey, slot uint64) (*accounts.Account, bool) {
+	versions := t.versions[key]
+	for i := len(versions) - 1; i >= 0 && versions[i].slot >= slot; i-- {
+		if versions[i].slot == slot {
+			return versions[i].acct, true
+		}
+	}
+	return nil, false
+}
+
+// partial executes only the cone of one transaction of block, on top of the
+// last bank, and captures the transaction. It does not advance the replay:
+// the block is not finished and r stays where it was. The caller checks the
+// result with cone.check.
+func (r *CheckpointReplay) partial(block *b.Block, capture *blockMetadataCapture, cone *blockCone) (*sealevel.SlotCtx, error) {
+	if block == nil || block.Slot <= r.parent.Slot {
+		return nil, fmt.Errorf("checkpoint replay at slot %d cannot take this block", r.parent.Slot)
+	}
+	block.PrivateReplay = true
+	block.Epoch = r.epochSchedule.GetEpoch(block.Slot)
+	if block.Epoch != r.epoch {
+		return nil, ErrCheckpointReplayCrossesEpoch
+	}
+	if err := configureBlockFromParent(block, r.parent, r.epochSchedule, false); err != nil {
+		return nil, err
+	}
+	block.LastBlockhash = r.parent.Blockhash
+	block.BlockHeight = r.blockHeight + 1
+	block.Features = r.parent.Features
+	hints := hintsFor(block)
+	if hints == nil {
+		return nil, errNoCone
+	}
+	use := &hintUse{hints: hints, execute: &cone.target, cone: cone, strict: true}
+	block.ReplayHints = use
+	slotCtx, err := processBlock(r.db, block, r.epochSchedule, r.workers, nil, r.hashes, r.tail, r.statuses, true, r.parentSysvars, capture)
+	if err != nil {
+		if errors.Is(err, errNoCone) {
+			return nil, errNoCone
+		}
+		return nil, fmt.Errorf("cone replay in slot %d: %w", block.Slot, err)
+	}
+	if use.violated.Load() {
+		return nil, fmt.Errorf("slot %d: %w", block.Slot, ErrReplayHintsDisagree)
+	}
+	return slotCtx, nil
+}

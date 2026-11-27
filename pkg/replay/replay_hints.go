@@ -125,6 +125,13 @@ type hintUse struct {
 	// execute, when set, is a transaction to run even if it is a recorded
 	// failure: the caller wants its real result, not just its effects.
 	execute *solana.Signature
+	// cone, when set, makes the block run only one transaction's cone
+	// (cone_replay.go).
+	cone *blockCone
+	// strict also holds every executed transaction to the outcome and the
+	// compute its hint recorded. A cone replay has no bank hash to fall back
+	// on, so it checks all it can.
+	strict bool
 }
 
 type replayHintStore struct {
@@ -264,7 +271,11 @@ func replayHintsAtOutcome(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, com
 		hints.outcomes = append(hints.outcomes, hintOutcome{signature, failed, int32(computeUnits/1000) + 1, hintErr})
 		hints.mu.Unlock()
 	case *hintUse:
-		if hint, known := hints.hints.bySig[signature]; known && failed && !hint.failed {
+		hint, known := hints.hints.bySig[signature]
+		if known && failed && !hint.failed {
+			hints.violated.Store(true)
+		}
+		if hints.strict && !hints.knownFailure(tx) && (!known || failed != hint.failed || hint.kcu != int32(computeUnits/1000)+1) {
 			hints.violated.Store(true)
 		}
 	}

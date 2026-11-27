@@ -50,6 +50,9 @@ type CheckpointQuerier struct {
 	// folds replayed in memory (FoldReplay). The first query in a fold then
 	// replays the whole fold; later ones execute only their own block.
 	KeepFolds int
+	// WholeBlocks makes a kept-fold query execute its whole block instead
+	// of only the transaction's cone (measurement).
+	WholeBlocks bool
 
 	kept keptFolds
 }
@@ -76,6 +79,14 @@ type TransactionReplay struct {
 	// FromKeptFold is set when the answer came from a fold kept in memory;
 	// BuiltFold when this query was the one that replayed and kept it.
 	FromKeptFold, BuiltFold bool
+	// FromCone is set when only the transaction's cone inside its block was
+	// executed and checked against the recorded state; ConeFellBack when
+	// that was tried, did not reproduce it, and the whole block answered.
+	FromCone, ConeFellBack bool
+	// BlockTransactions counts the block's transactions; ConeExecuted the
+	// ones a cone replay executed in full, the target included; ConeSkipped
+	// the recorded failures in the cone, whose fee alone was applied.
+	BlockTransactions, ConeExecuted, ConeSkipped int
 	// KeptFoldBytes estimates the memory the kept fold holds.
 	KeptFoldBytes uint64
 	// UsedHints reports whether stored hints sped the replay up; FellBack is

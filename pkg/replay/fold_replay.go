@@ -3,12 +3,14 @@ package replay
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"sync"
 	"time"
 
+	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
 	"github.com/gagliardetto/solana-go"
@@ -141,8 +143,11 @@ func (q *CheckpointQuerier) buildFold(ctx context.Context, boundary uint64, hint
 	return kept, nil
 }
 
-// transaction executes the block at slot on the kept state before it and
-// returns what the transaction did there.
+// transaction returns what the transaction did in the block at slot, executed
+// on the kept state before that block. With hints it first runs only the
+// transaction's cone (cone_replay.go); if that cannot be done or does not
+// reproduce what the node recorded, it executes the whole block and compares
+// the bank hash.
 func (fold *FoldReplay) transaction(ctx context.Context, q *CheckpointQuerier, slot uint64, signature solana.Signature, hints bool) (*TransactionReplay, error) {
 	start := time.Now()
 	at, ok := fold.position[slot]
@@ -153,37 +158,84 @@ func (fold *FoldReplay) transaction(ctx context.Context, q *CheckpointQuerier, s
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}
-	// Decoded afresh for every query: a replay changes the block it is given.
-	block, err := turbine.BlockFromSpooledPackets(slot, packets)
+	// Decoded afresh for every run: a replay changes the block it is given.
+	decode := func() (*b.Block, error) {
+		block, err := turbine.BlockFromSpooledPackets(slot, packets)
+		if err != nil {
+			return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
+		}
+		return block, nil
+	}
+	// Each run gets its own copy of the parent bank and its own view of the
+	// kept state.
+	replayOn := func() *CheckpointReplay {
+		parent := fold.banks[at]
+		return &CheckpointReplay{
+			db: fold.base.db, tail: fold.base.tail.viewAfter(parent.slotCtx.Slot),
+			epochSchedule: fold.base.epochSchedule, workers: q.Workers,
+			statuses: NewTransactionStatusCache(), hashes: &persistedTracker{},
+			parent: bankShell(parent.slotCtx), parentSysvars: parent.sysvars, blockHeight: parent.blockHeight, epoch: fold.base.epoch,
+			useHints: hints,
+		}
+	}
+	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: fold.boundary, FromKeptFold: true, BlocksReplayed: 1}
+
+	if hints && !q.WholeBlocks {
+		block, err := decode()
+		if err != nil {
+			return nil, err
+		}
+		result.Setup = time.Since(start)
+		replayStart := time.Now()
+		cone := &blockCone{target: signature}
+		capture := &blockMetadataCapture{watch: watchSignature(signature)}
+		slotCtx, err := replayOn().partial(block, capture, cone)
+		if err == nil {
+			err = cone.check(slotCtx, fold.base.tail, slot)
+		}
+		if err == nil {
+			err = result.take(capture)
+		}
+		switch {
+		case err == nil:
+			result.Replay = time.Since(replayStart)
+			result.UsedHints, result.FromCone = true, true
+			result.BlockTransactions, result.ConeExecuted, result.ConeSkipped = len(block.Transactions), cone.executed, cone.skipped
+			return result, nil
+		case errors.Is(err, ErrTransactionNotInBlock), errors.Is(err, ErrCheckpointReplayCrossesEpoch), ctx.Err() != nil:
+			return nil, err
+		case errors.Is(err, errNoCone):
+		default:
+			// Not reproduced: the whole block, checked by its bank hash, answers.
+			result.ConeFellBack = true
+		}
+		if cone.index < 0 && errors.Is(err, errNoCone) && hintsFor(block) != nil {
+			return nil, ErrTransactionNotInBlock
+		}
+		start = time.Now()
+	}
+
+	block, err := decode()
 	if err != nil {
-		return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
+		return nil, err
 	}
-	parent := fold.banks[at]
-	parent.slotCtx = bankShell(parent.slotCtx) // this query's own copy
-	replay := &CheckpointReplay{
-		db: fold.base.db, tail: fold.base.tail.viewAfter(parent.slotCtx.Slot),
-		epochSchedule: fold.base.epochSchedule, workers: q.Workers,
-		statuses: NewTransactionStatusCache(), hashes: &persistedTracker{},
-		parent: parent.slotCtx, parentSysvars: parent.sysvars, blockHeight: parent.blockHeight, epoch: fold.base.epoch,
-		useHints: hints,
-	}
-	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: fold.boundary, FromKeptFold: true}
-	result.Setup = time.Since(start)
+	replay := replayOn()
+	result.Setup += time.Since(start)
 	replayStart := time.Now()
 	capture := &blockMetadataCapture{watch: watchSignature(signature)}
 	slotCtx, err := replay.next(block, capture, &signature)
 	if err != nil {
 		return nil, err
 	}
-	result.BlocksReplayed = 1
 	if !bytes.Equal(slotCtx.FinalBankhash, fold.recorded[at][:]) {
 		return nil, fmt.Errorf("slot %d: %w", slot, errBankHashDiffers)
 	}
 	if err := result.take(capture); err != nil {
 		return nil, fmt.Errorf("slot %d: %w", slot, err)
 	}
-	result.Replay = time.Since(replayStart)
+	result.Replay += time.Since(replayStart)
 	result.UsedHints = replay.HintedBlocks > 0
+	result.BlockTransactions = len(block.Transactions)
 	return result, nil
 }
 
