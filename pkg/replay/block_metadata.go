@@ -72,6 +72,11 @@ func (capture *blockMetadataCapture) beginGroup(ctx *sealevel.SlotCtx, txs []*so
 	return group
 }
 
+// capturesEveryTransaction reports whether no watch set narrows the group.
+func (group *transactionMetadataGroup) capturesEveryTransaction() bool {
+	return group != nil && group.selected == nil
+}
+
 func (group *transactionMetadataGroup) transaction(index int) *transactionMetadataCapture {
 	if group == nil || (group.selected != nil && !group.selected[index]) {
 		return nil
@@ -122,6 +127,25 @@ func (capture *blockMetadataCapture) seal(block *b.Block, ctx *sealevel.SlotCtx)
 		Slot: block.Slot, ParentSlot: block.ParentSlot, Blockhash: block.Blockhash,
 		PreviousBlockhash: block.LastBlockhash,
 		ParentBankhash:    block.ParentBankhash, Bankhash: bankhash, Transactions: capture.records,
+		Watched: capture.watch != nil,
+	}
+	capture.records = nil
+}
+
+// sealPartial closes the capture of a block that ran only some of its
+// transactions (a cone replay): the record has no bank hash.
+func (capture *blockMetadataCapture) sealPartial(block *b.Block) {
+	if capture == nil || capture.Err != nil {
+		return
+	}
+	if capture.seen != len(block.Transactions) || len(capture.records) != capture.expected {
+		capture.fail(errors.New("block metadata is incomplete"))
+		return
+	}
+	capture.Record = &blockMetadata{
+		Slot: block.Slot, ParentSlot: block.ParentSlot, Blockhash: block.Blockhash,
+		PreviousBlockhash: block.LastBlockhash,
+		ParentBankhash:    block.ParentBankhash, Transactions: capture.records,
 		Watched: capture.watch != nil,
 	}
 	capture.records = nil

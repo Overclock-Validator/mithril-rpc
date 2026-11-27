@@ -800,8 +800,10 @@ func loadBlockAccountsAndUpdateSysvars(
 
 			newClockBytes := clock.MustMarshal()
 			copy(clockAcct.Data, newClockBytes)
-			sealevel.SysvarCache.Clock.Sysvar = &clock
-			sealevel.SysvarCache.Clock.Acct = clockAcct
+			if !block.PrivateReplay {
+				sealevel.SysvarCache.Clock.Sysvar = &clock
+				sealevel.SysvarCache.Clock.Acct = clockAcct
+			}
 			err = accts.SetAccountWithoutLock(sealevel.SysvarClockAddr, clockAcct)
 			if err != nil {
 				panic("unable to set clock sysvar to accts")
@@ -867,8 +869,10 @@ func loadBlockAccountsAndUpdateSysvars(
 			slotHashes.Update(block.Slot, block.ParentSlot, block.ParentBankhash)
 			newSlotHashesBytes := slotHashes.MustMarshal()
 			slotHashesAcct.Data = newSlotHashesBytes
-			sealevel.SysvarCache.SlotHashes.Sysvar = &slotHashes
-			sealevel.SysvarCache.SlotHashes.Acct = slotHashesAcct
+			if !block.PrivateReplay {
+				sealevel.SysvarCache.SlotHashes.Sysvar = &slotHashes
+				sealevel.SysvarCache.SlotHashes.Acct = slotHashesAcct
+			}
 			err = accts.SetAccountWithoutLock(sealevel.SysvarSlotHashesAddr, slotHashesAcct)
 			if err != nil {
 				panic("unable to set slothashes sysvar to accountsdb")
@@ -1663,8 +1667,10 @@ func configureInitialBlockFromResume(acctsDb *accountsdb.AccountsDb,
 			if err := clock.UnmarshalWithDecoder(bin.NewBinDecoder(clockAcct.Data)); err != nil {
 				return fmt.Errorf("cannot resume: failed to decode restored clock sysvar: %w", err)
 			}
-			sealevel.SysvarCache.Clock.Sysvar = &clock
-			sealevel.SysvarCache.Clock.Acct = clockAcct
+			if !block.PrivateReplay {
+				sealevel.SysvarCache.Clock.Sysvar = &clock
+				sealevel.SysvarCache.Clock.Acct = clockAcct
+			}
 		}
 	} else {
 		// No blockhash context in state file - this should not happen with new state files,
@@ -2921,6 +2927,17 @@ func ReplayBlocks(
 	if len(opts.RepairPeerSeeds) > 0 {
 		mlog.Log.Infof("repair: seeding %d peers remembered from the previous run", len(opts.RepairPeerSeeds))
 	}
+	benchLoadCtx, stopBenchLoad := context.WithCancel(context.Background())
+	defer stopBenchLoad()
+	startBenchCheckpointLoad(benchLoadCtx, acctsDb)
+	waitBenchReplay := startBenchCheckpointReplay(benchLoadCtx, acctsDb, mithrilState)
+	waitBenchQuery := startBenchCheckpointQuery(benchLoadCtx, acctsDb, mithrilState)
+	defer func() {
+		// Deferred calls run last first: stop, then wait.
+		stopBenchLoad()
+		waitBenchReplay()
+		waitBenchQuery()
+	}()
 	var prefetcher *accountPrefetcher
 	if accountPrefetchEnabled {
 		var src blockAccountSource = acctsDb
@@ -4788,6 +4805,21 @@ func newSlotCtx(block *b.Block, accts accounts.Accounts, parentAccts accounts.Ac
 
 		SerializedParameterArena: SerializedParameterArena,
 	}
+	if block.PrivateReplay {
+		// No shared arena (parameters go to the heap), and vote cache and stake
+		// index changes stay in the bank; nothing ever publishes them. An arena
+		// of its own was tried and measured: a hinted private block reserves
+		// under 3 MiB of parameters, so it changed neither speed nor memory.
+		slotCtx.SerializedParameterArena = nil
+		slotCtx.PrivateReplay = true
+		slotCtx.DeferVoteCachePublication = true
+		if use := blockHintUse(block); use != nil {
+			slotCtx.ReplayHints = use
+		}
+	} else if replayHintsEnabled {
+		transactions := max(len(block.Transactions), 1024)
+		slotCtx.ReplayHints = &hintRecorder{commits: make([]hintCommit, 0, transactions), outcomes: make([]hintOutcome, 0, transactions)}
+	}
 	// Guard: a nil *unrootedTail stored in the AccountReader interface would be a
 	// non-nil typed-nil and break the nil check in GetAccountFromAccountsDb.
 	if tail := normalizeUnrootedState(tail); tail != nil {
@@ -5072,6 +5104,11 @@ func parallelTxLoop(
 		trace := newDepTrace(block)
 		loopStart := time.Now()
 		workAhead := newWorkAhead(slotCtx, block, executionPlan.execute, dbgOpts)
+		if metadata.capturesEveryTransaction() {
+			// Every transaction must execute in order to be captured, so an
+			// early execution could never be adopted.
+			workAhead = nil
+		}
 		var onSend func(int)
 		if trace != nil {
 			onSend = func(tx int) { trace.recordSend(tx, time.Since(loopStart)) }
@@ -5102,8 +5139,11 @@ func parallelTxLoop(
 				shadow.ready(idx)
 			}
 			executed, release := workAhead.claim(idx)
+			if metadata.transaction(idx) != nil {
+				executed = nil // a captured transaction executes here, not early
+			}
 			execStart := time.Now()
-			txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, sealevel.BorrowedAccountArenas[worker], shouldVerifySignatures, executed, timings.at(worker), metadata.transaction(idx), results.transaction(idx))
+			txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(worker)), shouldVerifySignatures, executed, timings.at(worker), metadata.transaction(idx), results.transaction(idx))
 			execElapsed := time.Since(execStart)
 			release()
 			if writableBefore != nil {
@@ -5140,7 +5180,7 @@ func parallelTxLoop(
 
 		if directDispatch && shadow == nil && schedulingOnFor(slotCtx.Slot) {
 			metrics.GlobalBlockReplay.DependencyPlannerDispatch.AddTiming(
-				runDependencyPlan(dependencyPlan, txParallelism, workAhead, scheduleFor(block.Transactions, slotCtx.Slot), onSend, processTx))
+				runDependencyPlan(dependencyPlan, txParallelism, workAhead, hintedSchedule(slotCtx, block.Transactions, scheduleFor(block.Transactions, slotCtx.Slot)), onSend, processTx))
 		} else {
 			go func() {
 				defer close(plannerDone)
@@ -5220,7 +5260,7 @@ func parallelTxLoop(
 					if int(idx) < len(block.TxMetas) {
 						txMeta = block.TxMetas[idx]
 					}
-					txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, sealevel.BorrowedAccountArenas[workerIdx], shouldVerifySignatures, nil, nil, metadata.transaction(int(idx)), results.transaction(int(idx)))
+					txFeeInfos[idx], txComputeUnitsConsumed[idx], errs[idx] = processTransactionWithResult(slotCtx, sigverifyWg, block.Transactions[idx], txMeta, dbgOpts, borrowedAccountArena(block, int(workerIdx)), shouldVerifySignatures, nil, nil, metadata.transaction(int(idx)), results.transaction(int(idx)))
 					txErr := errs[idx]
 					if txMeta != nil && txErr == nil && txMeta.Err != nil {
 						mlog.Log.Errorf("[run:%s] DIVERGENCE in slot %d: tx %s succeeded locally but failed onchain: %+v",
@@ -5390,7 +5430,8 @@ func processBlockWithResults(
 	results *blockResultCapture,
 ) (*sealevel.SlotCtx, error) {
 	if metadata != nil {
-		*metadata = blockMetadataCapture{}
+		// A fresh capture for this attempt, with the session's watch set kept.
+		*metadata = blockMetadataCapture{watch: metadata.watch}
 	}
 	if block == nil {
 		return nil, errors.New("validate transaction messages: nil block")
@@ -5430,7 +5471,9 @@ func processBlockWithResults(
 	exec.results = results
 	defer exec.close()
 	exec.setReplayStage("parameter_arena")
-	resetSerializedParameterArena()
+	if !block.PrivateReplay {
+		resetSerializedParameterArena()
+	}
 	exec.setReplayStage("prepare_dependency_planner")
 
 	plannerPreparationStart := time.Now()
@@ -5455,7 +5498,9 @@ func processBlockWithResults(
 	if err := bankSysvars.ValidateForExecution(); err != nil {
 		return nil, fmt.Errorf("invalid bank sysvar snapshot at slot %d: %w", block.Slot, err)
 	}
-	metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	if !block.PrivateReplay {
+		metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	}
 
 	slotCtxSetupStart := time.Now()
 	if err := exec.installSlotCtx(accts, parentAccts, accountMapCapacity, bankSysvars); err != nil {
@@ -5469,6 +5514,22 @@ func processBlockWithResults(
 	}
 	slotCtx.NumSignatures = executionPlan.processedSignatures
 	metrics.GlobalBlockReplay.SlotCtxSetup.AddTimingSince(slotCtxSetupStart)
+	// A cone replay executes only the transactions one target depends on.
+	// Address lookups are resolved by now, which choosing them needs.
+	var cone *blockCone
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		if !block.PrivateReplay {
+			return nil, errors.New("a cone replay must be a private replay")
+		}
+		cone = use.cone
+		only := cone.choose(block.Transactions, use.hints)
+		if only == nil {
+			return nil, errNoCone
+		}
+		for idx := range executionPlan.execute {
+			executionPlan.execute[idx] = executionPlan.execute[idx] && only[idx]
+		}
+	}
 	var txFeeAccumulator fees.TxFeeInfoAccumulator
 	var totalComputeUnitsConsumed uint64
 	start = time.Now()
@@ -5487,13 +5548,22 @@ func processBlockWithResults(
 		txFeeAccumulator, totalComputeUnitsConsumed, txLoopErr = sequentialTxLoop(slotCtx, &exec.sigverifyWg, block, executionPlan, txComputeUnitsConsumed, dbgOpts, shouldVerifySignatures, groupMetadata, groupResults)
 	}
 	txLoopRegion.End()
-	metrics.GlobalBlockReplay.TxLoop.AddTimingSince(start)
+	if !block.PrivateReplay {
+		metrics.GlobalBlockReplay.TxLoop.AddTimingSince(start)
+	}
 	if txLoopErr != nil {
 		// The partially executed SlotCtx is dropped unfinalized.
 		return nil, fmt.Errorf("execute transactions for slot %d: %w", block.Slot, txLoopErr)
 	}
 	metadata.finishGroup(groupMetadata)
 	slotCtx.TotalComputeUnitsConsumed = totalComputeUnitsConsumed
+	if cone != nil {
+		// The block is not finished: no end-of-block phase, bank hash or
+		// publication. The bank is only good for reading what the cone left.
+		exec.sigverifyWg.Wait()
+		metadata.sealPartial(block)
+		return slotCtx, nil
+	}
 
 	exec.txFeeAccumulator = txFeeAccumulator
 	exec.totalCU = totalComputeUnitsConsumed
@@ -5521,4 +5591,14 @@ func recordFullToReplayed(block *b.Block) time.Time {
 	metrics.GlobalBlockReplay.FullToReplayed.AddTiming(fullToReplayed)
 	_ = statsd.Duration(statsd.ReplayFullToReplayed, fullToReplayed, nil)
 	return now
+}
+
+// borrowedAccountArena is worker's arena for executing block's transactions.
+// The arenas belong to the node's own replay workers, so a private replay,
+// whose workers run at the same time, takes none and allocates on the heap.
+func borrowedAccountArena(block *b.Block, worker int) *arena.Arena[sealevel.BorrowedAccount] {
+	if (block != nil && block.PrivateReplay) || worker < 0 || worker >= len(sealevel.BorrowedAccountArenas) {
+		return nil
+	}
+	return sealevel.BorrowedAccountArenas[worker]
 }

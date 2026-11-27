@@ -51,7 +51,13 @@ func decodeFoldMeta(data []byte) (foldMeta, error) {
 // readFoldMeta returns the current fold watermark, or (zero, false) on a fresh
 // (never-folded) store.
 func (db *AccountsDb) readFoldMeta() (foldMeta, bool, error) {
-	val, closer, err := db.Index.Get(metaKeyLastBatch)
+	return readFoldMetaFrom(db.Index)
+}
+
+// readFoldMetaFrom reads the fold commit watermark as reader sees it, a
+// snapshot included.
+func readFoldMetaFrom(reader pebble.Reader) (foldMeta, bool, error) {
+	val, closer, err := reader.Get(metaKeyLastBatch)
 	if err != nil {
 		if err == pebble.ErrNotFound {
 			return foldMeta{}, false, nil
@@ -322,6 +328,13 @@ func (db *AccountsDb) CommitBatch(
 		return BatchCommitResult{}, err
 	}
 	db.trackManifestLocked(segmentManifestPath(db.AcctsDir, manifest.ThroughSlot, manifest.FileId))
+	// Before the index commit: a reader that sees this batch as the head must
+	// be able to find its manifest. An entry for a batch that then fails to
+	// commit is never consulted, and the retry overwrites it.
+	db.foldManifests.note(ManifestHeader{
+		Kind: ManifestKindFold, BatchSeq: batchSeq, FromSlot: fromSlot, ThroughSlot: throughSlot, FileId: fileId,
+		DataLen: dataLen, DataCRC: dataCRC, Path: segmentManifestPath(db.AcctsDir, throughSlot, fileId),
+	})
 	fire(db.foldHooks.afterManifestRename)
 
 	clock.step(&timings.Manifest)

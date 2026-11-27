@@ -760,9 +760,17 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 	// A watched transaction is also captured for the personal RPC index. That
 	// capture reads post-state once every other step below has finished, so its
 	// deferred finish is registered first and runs last.
-	rpcCap := startRPCCapture(tx)
+	// A private replay publishes nothing, so it captures nothing for the index.
+	var rpcCap *rpcCapture
+	if !slotCtx.PrivateReplay {
+		rpcCap = startRPCCapture(tx)
+	}
 	if rpcCap != nil {
 		defer func() { rpcCap.finish(slotCtx, tx, feeInfo, computeUnits, executionErr) }()
+	}
+	var hintTxErr *TransactionError
+	if slotCtx.ReplayHints != nil {
+		defer func() { replayHintsAtOutcome(slotCtx, tx, computeUnits, executionErr != nil, hintTxErr) }()
 	}
 	if trace.IsEnabled() && slotCtx.TraceCtx != nil {
 		regionType := "ProcessTransaction"
@@ -844,6 +852,7 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 	if rpcCap != nil {
 		rpcCap.observe(&output)
 	}
+	hintTxErr = output.ProcessingResult.TransactionError
 	if result != nil {
 		defer func() {
 			if feeInfo != nil {
