@@ -98,6 +98,9 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				mlog.Log.Infof("bench checkpoint query history: %d answers from account history (no fold replayed); it declined %d queries, %d of them after trying and not matching the recorded state; last reason: %s",
 					fromHistory, querier.historyDeclined.Load(), querier.historyDisagreed.Load(), reason)
 			}
+			if reason, _ := querier.lastHistoryDisagreement.Load().(string); reason != "" {
+				mlog.Log.Infof("bench checkpoint query history: last result that did not match: %s", reason)
+			}
 			if len(answers) == 0 {
 				mlog.Log.Infof("bench checkpoint query: no answers, %d failures", failures)
 				return

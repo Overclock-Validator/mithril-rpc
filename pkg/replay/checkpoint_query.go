@@ -71,6 +71,8 @@ type CheckpointQuerier struct {
 	historyDeclined, historyDisagreed atomic.Int64
 	// lastHistoryRefusal is the latest reason (a string), for diagnosis.
 	lastHistoryRefusal atomic.Value
+	// lastHistoryDisagreement is the latest result that did not match.
+	lastHistoryDisagreement atomic.Value
 }
 
 // TransactionReplay is what a transaction did, as replayed.
@@ -150,6 +152,7 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 		q.historyDeclined.Add(1)
 		if !errors.Is(err, errHistoryCannotAnswer) {
 			q.historyDisagreed.Add(1)
+			q.lastHistoryDisagreement.Store(fmt.Sprintf("slot %d %s: %v", slot, signature, err))
 		}
 		q.lastHistoryRefusal.Store(err.Error())
 	}

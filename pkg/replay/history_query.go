@@ -11,6 +11,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/history"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
@@ -248,6 +249,20 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
 			return source.at(ctx, parent.Slot, keys)
 		}}
+	// The bank is built from every sysvar and feature account as of the
+	// parent: read them in one batch, not one by one.
+	var bankKeys []solana.PublicKey
+	if err := sealevel.RangeBankSysvarAddresses(func(key solana.PublicKey) error { bankKeys = append(bankKeys, key); return nil }); err != nil {
+		return nil, err
+	}
+	for _, gate := range features.AllFeatureGates {
+		bankKeys = append(bankKeys, gate.Address)
+	}
+	bankAccounts, err := source.at(ctx, parent.Slot, bankKeys)
+	if err != nil {
+		return nil, err
+	}
+	tail.preload(bankKeys, bankAccounts)
 	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, q.Workers)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
