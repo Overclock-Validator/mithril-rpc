@@ -90,6 +90,7 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			gib := func(v uint64) float64 { return float64(v) / (1 << 30) }
 			mlog.Log.Infof("bench checkpoint query memory: heap in use %.2f GiB before a forced collection, %.2f after; idle heap not returned to the system %.2f GiB; taken from the system %.2f GiB; kept folds hold about %.2f GiB of account versions each",
 				gib(before.HeapAlloc), gib(after.HeapAlloc), gib(after.HeapIdle-after.HeapReleased), gib(after.Sys), gib(keptBytes))
+			mlog.Log.Infof("bench checkpoint query history: %s", replayHintsSidecarSummary())
 			if sysvarBoundaries > 0 {
 				mlog.Log.Infof("bench checkpoint query history: Clock and SlotHashes compared at %d fold boundaries, %d differ from the resume record", sysvarBoundaries, sysvarDiffer)
 			}

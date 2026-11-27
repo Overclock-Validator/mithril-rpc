@@ -739,6 +739,7 @@ func (t *unrootedTail) buildFoldJob(through uint64, force bool, hookOverrides ..
 	var historyBank *history.BankData
 	if hb, ok := t.committer.(historyBankStager); ok && hb.HistoryEnabled() {
 		historyBank = foldHistoryBank(chunk, t.contexts, through)
+		attachReplayHints(historyBank)
 	}
 	return &foldJob{
 		historyBank:                            historyBank,

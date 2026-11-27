@@ -132,6 +132,9 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 		return nil, ctx.Err()
 	}
 	queued := time.Since(start)
+	if store := q.DB.History(); store != nil && storedHints.store.Load() != store {
+		UseStoredReplayHints(store)
+	}
 	if !q.NoHints && !q.WholeBlocks && !q.NoHistory {
 		// Account history first: nothing is replayed before the block. It
 		// declines whatever it cannot serve, and a result it cannot

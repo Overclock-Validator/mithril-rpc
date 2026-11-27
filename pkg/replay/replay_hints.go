@@ -60,6 +60,9 @@ type txHint struct {
 type blockHints struct {
 	blockhash [32]byte
 	bySig     map[solana.Signature]txHint
+	// pending holds hints read from account history that still name accounts
+	// by position (replay_hints_store.go); nil otherwise.
+	pending []ReplayHintRecord
 }
 
 // hintRecorder collects one block's hints while the node replays it. The
@@ -89,6 +92,9 @@ type recordedHints struct {
 	recorder  *hintRecorder
 	once      sync.Once
 	hints     *blockHints
+	// encoded is the block's encoded hints, once ready, for the fold that
+	// stores them with account history.
+	encoded atomic.Pointer[[]byte]
 }
 
 func (recorded *recordedHints) build() *blockHints {
@@ -161,11 +167,12 @@ func (store *replayHintStore) get(slot uint64) *recordedHints {
 	return store.bySlot[slot]
 }
 
-// hintsFor returns the stored hints for exactly this block, or nil.
+// hintsFor returns the hints for exactly this block, or nil: the ones kept in
+// memory, else the ones account history stores for it.
 func hintsFor(block *b.Block) *blockHints {
 	recorded := replayHints.get(block.Slot)
 	if recorded == nil || recorded.blockhash != block.Blockhash || recorded.blockhash == ([32]byte{}) {
-		return nil
+		return hintsFromStore(block)
 	}
 	return recorded.build()
 }
@@ -291,6 +298,7 @@ func sealReplayHints(slotCtx *sealevel.SlotCtx, block *b.Block) {
 	}
 	recorded := &recordedHints{blockhash: block.Blockhash, recorder: recorder}
 	replayHints.put(block.Slot, recorded)
+	recorded.encodeLater(block)
 	if sink := replayHintSink.Load(); sink != nil {
 		if encoded, err := encodeReplayHints(block, recorded.build()); err == nil {
 			(*sink)(block.Slot, block.Blockhash, encoded)

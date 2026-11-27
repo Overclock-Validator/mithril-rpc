@@ -678,6 +678,10 @@ func loadBlockAccountsAndUpdateSysvars(
 		return nil, nil, 0, bankSysvars, err
 	}
 
+	// Hints read back from account history name accounts by position, which
+	// only now can be turned into keys.
+	resolvePendingHints(block)
+
 	// Live ALT transactions have no RPC metadata, so their account accesses are
 	// knowable only after lookup resolution. Extract their compact accesses and
 	// build the graph concurrently with account loading and sysvar updates. For
