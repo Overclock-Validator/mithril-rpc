@@ -51,7 +51,9 @@ var (
 type blockCone struct {
 	target solana.Signature
 
-	// Set by choose.
+	// Set by choose, which runs once: asking again returns the same choice.
+	chosen   bool
+	mask     []bool
 	index    int
 	executed int // transactions executed in full, the target included
 	skipped  int // recorded failures in the cone: only their fee is applied
@@ -94,6 +96,17 @@ func coneWrites(tx *solana.Transaction, hint txHint, known bool, visit func(sola
 // returns nil when there is nothing to build a cone from. txs must have their
 // address lookups resolved.
 func (cone *blockCone) choose(txs []*solana.Transaction, hints *blockHints) []bool {
+	if !cone.chosen {
+		cone.chosen = true
+		cone.mask = cone.chooseFrom(txs, hints)
+	}
+	if len(cone.mask) != len(txs) {
+		return nil
+	}
+	return cone.mask
+}
+
+func (cone *blockCone) chooseFrom(txs []*solana.Transaction, hints *blockHints) []bool {
 	if hints == nil {
 		return nil
 	}

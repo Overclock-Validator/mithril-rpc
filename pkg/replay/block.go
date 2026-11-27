@@ -688,7 +688,23 @@ func loadBlockAccountsAndUpdateSysvars(
 	}
 
 	phaseStart = time.Now()
-	dedupedAccts, uniqueWritableAccounts := extractAndDedupeBlockAccts(block)
+	// A cone replay executes a few of the block's transactions, so it loads
+	// only their accounts. The cone can be chosen now that lookups are
+	// resolved; with nothing to choose from, the whole block is loaded and
+	// the caller refuses the block afterwards.
+	loadFor := block
+	if use := blockHintUse(block); use != nil && use.cone != nil && block.PrivateReplay {
+		if only := use.cone.choose(block.Transactions, use.hints); only != nil {
+			chosen := &b.Block{UpdatedAccts: block.UpdatedAccts}
+			for idx, tx := range block.Transactions {
+				if only[idx] {
+					chosen.Transactions = append(chosen.Transactions, tx)
+				}
+			}
+			loadFor = chosen
+		}
+	}
+	dedupedAccts, uniqueWritableAccounts := extractAndDedupeBlockAccts(loadFor)
 	// The footer-owned nanosecond clock is bank state even when no transaction
 	// mentions it. Pin the exact parent account (or AccountsDB's tombstone for
 	// absence) in the same batch snapshot as all other execution accounts. This
