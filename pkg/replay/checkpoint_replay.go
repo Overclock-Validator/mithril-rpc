@@ -34,6 +34,10 @@ var ErrCheckpointReplayCrossesEpoch = errors.New("checkpoint replay cannot cross
 type checkpointTail struct {
 	view    *accountsdb.CheckpointView
 	overlay *accounts.WorkingSet
+	// load, when set, reads the starting accounts instead of view: a replay
+	// that starts from account history at a slot, not from a fold boundary
+	// (history_query.go). An absent account comes back nil.
+	load func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error)
 	// preloaded holds accounts as of the boundary, nil for an absent account.
 	preloaded map[solana.PublicKey]*accounts.Account
 	// fetched holds boundary accounts read during the replay (the ones no
@@ -114,7 +118,13 @@ func (t *checkpointTail) boundary(ctx context.Context, keys []solana.PublicKey, 
 	if len(lookups) == 0 {
 		return nil
 	}
-	loaded, _, err := t.view.LoadAccounts(ctx, lookups)
+	var loaded []*accounts.Account
+	var err error
+	if t.load != nil {
+		loaded, err = t.load(ctx, lookups)
+	} else {
+		loaded, _, err = t.view.LoadAccounts(ctx, lookups)
+	}
 	if err != nil {
 		return err
 	}
@@ -320,12 +330,17 @@ func NewCheckpointReplay(ctx context.Context, db *accountsdb.AccountsDb, view *a
 	if record.Slot != view.ThroughSlot() {
 		return nil, fmt.Errorf("resume record is for slot %d, the checkpoint ends at %d", record.Slot, view.ThroughSlot())
 	}
-	resume, err := ResumeStateFromRootedContext(&record, nil)
+	return newCheckpointReplayFrom(ctx, db, newCheckpointTail(view), persisted, &record, workers)
+}
+
+// newCheckpointReplayFrom prepares a replay that starts after record's slot,
+// reading the accounts as of that slot through tail.
+func newCheckpointReplayFrom(ctx context.Context, db *accountsdb.AccountsDb, tail *checkpointTail, persisted *state.MithrilState, record *state.ResumeContext, workers int) (*CheckpointReplay, error) {
+	resume, err := ResumeStateFromRootedContext(record, nil)
 	if err != nil {
 		return nil, err
 	}
-	tail := newCheckpointTail(view)
-	bank, err := bankContextFromRecord(ctx, tail, persisted, &record, resume)
+	bank, err := bankContextFromRecord(ctx, tail, persisted, record, resume)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint bank at slot %d: %w", record.Slot, err)
 	}

@@ -191,7 +191,7 @@ func (fold *FoldReplay) transaction(ctx context.Context, q *CheckpointQuerier, s
 		capture := &blockMetadataCapture{watch: watchSignature(signature)}
 		slotCtx, err := replayOn().partial(block, capture, cone)
 		if err == nil {
-			err = cone.check(slotCtx, fold.base.tail, slot)
+			err = cone.check(slotCtx, slot, fold.base.tail.recordedAt(slot))
 		}
 		if err == nil {
 			err = result.take(capture)

@@ -51,6 +51,9 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 	// queried folds replayed in memory.
 	querier.KeepFolds, _ = strconv.Atoi(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP"))
 	querier.WholeBlocks = os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_WHOLE") == "1"
+	// MITHRIL_BENCH_CHECKPOINT_QUERY_NOHISTORY=1 keeps queries off account
+	// history even when the node records it.
+	querier.NoHistory = os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_NOHISTORY") == "1"
 	coneCheck := os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_CONECHECK") == "1" && !querier.WholeBlocks
 	var keptBytes uint64
 	finished := make(chan struct{})
@@ -67,7 +70,7 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		}
 		var answers []answer
 		var failures, wrong, checked, fellBack, failedTargets int
-		var coneFellBack, coneCompared, coneDiffer int
+		var coneFellBack, coneCompared, coneDiffer, fromHistory int
 		defer func() {
 			// Where the memory is once the run is over: what the heap holds
 			// before and after a forced collection, and what the process has
@@ -79,6 +82,10 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			gib := func(v uint64) float64 { return float64(v) / (1 << 30) }
 			mlog.Log.Infof("bench checkpoint query memory: heap in use %.2f GiB before a forced collection, %.2f after; idle heap not returned to the system %.2f GiB; taken from the system %.2f GiB; kept folds hold about %.2f GiB of account versions each",
 				gib(before.HeapAlloc), gib(after.HeapAlloc), gib(after.HeapIdle-after.HeapReleased), gib(after.Sys), gib(keptBytes))
+			if reason, _ := querier.lastHistoryRefusal.Load().(string); reason != "" || fromHistory > 0 {
+				mlog.Log.Infof("bench checkpoint query history: %d answers from account history (no fold replayed); it declined %d queries, %d of them after trying and not matching the recorded state; last reason: %s",
+					fromHistory, querier.historyDeclined.Load(), querier.historyDisagreed.Load(), reason)
+			}
 			if len(answers) == 0 {
 				mlog.Log.Infof("bench checkpoint query: no answers, %d failures", failures)
 				return
@@ -229,6 +236,9 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			}
 			answers = append(answers, answer{result.BlocksReplayed, result.Total, result.Setup, result.Replay, result.FromKeptFold, result.BuiltFold,
 				result.FromCone, result.ConeExecuted, result.ConeSkipped, result.BlockTransactions})
+			if result.FromHistory {
+				fromHistory++
+			}
 			if result.ConeFellBack {
 				coneFellBack++
 				if coneFellBack <= 5 {

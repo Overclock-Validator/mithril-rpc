@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -55,12 +56,21 @@ type CheckpointQuerier struct {
 	// WholeBlocks makes a kept-fold query execute its whole block instead
 	// of only the transaction's cone (measurement).
 	WholeBlocks bool
+	// NoHistory keeps queries off account history, so every one replays
+	// from a fold boundary (measurement).
+	NoHistory bool
 
 	kept keptFolds
 	// turn admits one query at a time: queries queue instead of running
 	// side by side, so together they use no more than Workers cores.
 	turnOnce sync.Once
 	turn     chan struct{}
+	// historyDeclined counts queries account history could not serve;
+	// historyDisagreed the ones among them where it tried and its result
+	// did not match the recorded state.
+	historyDeclined, historyDisagreed atomic.Int64
+	// lastHistoryRefusal is the latest reason (a string), for diagnosis.
+	lastHistoryRefusal atomic.Value
 }
 
 // TransactionReplay is what a transaction did, as replayed.
@@ -85,6 +95,9 @@ type TransactionReplay struct {
 	// FromKeptFold is set when the answer came from a fold kept in memory;
 	// BuiltFold when this query was the one that replayed and kept it.
 	FromKeptFold, BuiltFold bool
+	// FromHistory is set when the bank and the accounts came from account
+	// history, with no fold replayed (history_query.go).
+	FromHistory bool
 	// FromCone is set when only the transaction's cone inside its block was
 	// executed and checked against the recorded state; ConeFellBack when
 	// that was tried, did not reproduce it, and the whole block answered.
@@ -119,6 +132,24 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 		return nil, ctx.Err()
 	}
 	queued := time.Since(start)
+	if !q.NoHints && !q.WholeBlocks && !q.NoHistory {
+		// Account history first: nothing is replayed before the block. It
+		// declines whatever it cannot serve, and a result it cannot
+		// reproduce is answered by the replay from a fold boundary below.
+		result, err := q.attemptHistory(ctx, slot, signature)
+		if err == nil {
+			result.Queued, result.Total = queued, time.Since(start)
+			return result, nil
+		}
+		if errors.Is(err, ErrTransactionNotInBlock) || ctx.Err() != nil {
+			return nil, err
+		}
+		q.historyDeclined.Add(1)
+		if !errors.Is(err, errHistoryCannotAnswer) {
+			q.historyDisagreed.Add(1)
+		}
+		q.lastHistoryRefusal.Store(err.Error())
+	}
 	attempt := q.attempt
 	if q.KeepFolds > 0 {
 		attempt = q.attemptKept

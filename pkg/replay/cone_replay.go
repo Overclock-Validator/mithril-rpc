@@ -182,23 +182,31 @@ func sameAccountState(a, b *accounts.Account) bool {
 	return a.Lamports == b.Lamports && a.Owner == b.Owner && a.Executable == b.Executable && bytes.Equal(a.Data, b.Data)
 }
 
-// check compares the accounts the target left with what the kept replay holds
-// for them after the block.
-func (cone *blockCone) check(slotCtx *sealevel.SlotCtx, kept *checkpointTail, slot uint64) error {
+// check compares the accounts the target left with the recorded state after
+// the block. recorded returns an account as the node's own replay left it at
+// the end of the block (nil for a closed or absent account), and false when
+// nothing is recorded for it there.
+func (cone *blockCone) check(slotCtx *sealevel.SlotCtx, slot uint64, recorded func(solana.PublicKey) (*accounts.Account, bool)) error {
 	for _, key := range cone.final {
-		recorded, changed := kept.versionAtSlot(key, slot)
-		if !changed {
-			return fmt.Errorf("%w: %s has no recorded change at slot %d", errConeDisagrees, key, slot)
+		want, known := recorded(key)
+		if !known {
+			return fmt.Errorf("%w: %s has no recorded state at slot %d", errConeDisagrees, key, slot)
 		}
 		got, err := slotCtx.GetAccountShared(key)
 		if err != nil {
 			got = nil
 		}
-		if !sameAccountState(got, recorded) {
+		if !sameAccountState(got, want) {
 			return fmt.Errorf("%w: %s at slot %d", errConeDisagrees, key, slot)
 		}
 	}
 	return nil
+}
+
+// recordedAt reads the kept replay's state for cone.check: the version the
+// block at slot wrote.
+func (t *checkpointTail) recordedAt(slot uint64) func(solana.PublicKey) (*accounts.Account, bool) {
+	return func(key solana.PublicKey) (*accounts.Account, bool) { return t.versionAtSlot(key, slot) }
 }
 
 // versionAtSlot returns the version the kept replay's block at slot wrote.

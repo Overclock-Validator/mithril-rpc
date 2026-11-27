@@ -141,12 +141,12 @@ func TestConeCheckComparesWhatTheTargetLeft(t *testing.T) {
 		return &sealevel.SlotCtx{Accounts: set}
 	}
 	cone := &blockCone{final: []solana.PublicKey{key, closed}}
-	require.NoError(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}), kept, 12))
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{9}}), kept, 12), errConeDisagrees)
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 8, Data: []byte{2}}), kept, 12), errConeDisagrees)
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}, &accounts.Account{Key: closed, Lamports: 1}), kept, 12), errConeDisagrees)
+	require.NoError(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}), 12, kept.recordedAt(12)))
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{9}}), 12, kept.recordedAt(12)), errConeDisagrees)
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 8, Data: []byte{2}}), 12, kept.recordedAt(12)), errConeDisagrees)
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}, &accounts.Account{Key: closed, Lamports: 1}), 12, kept.recordedAt(12)), errConeDisagrees)
 	// No recorded change at the slot means the hint and the kept state differ.
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 5, Data: []byte{1}}), kept, 11), errConeDisagrees)
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 5, Data: []byte{1}}), 11, kept.recordedAt(11)), errConeDisagrees)
 }
 
 // A cone replay holds every executed transaction to its recorded outcome and
