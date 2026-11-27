@@ -757,8 +757,9 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 	if capture != nil {
 		*capture = transactionMetadataCapture{budget: capture.budget}
 	}
+	var hintTxErr *TransactionError
 	if slotCtx.ReplayHints != nil {
-		defer func() { replayHintsAtOutcome(slotCtx, tx, computeUnits, executionErr != nil) }()
+		defer func() { replayHintsAtOutcome(slotCtx, tx, computeUnits, executionErr != nil, hintTxErr) }()
 	}
 	if trace.IsEnabled() && slotCtx.TraceCtx != nil {
 		regionType := "ProcessTransaction"
@@ -829,6 +830,7 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 		}
 		output = LoadAndExecuteTransaction(input)
 	}
+	hintTxErr = output.ProcessingResult.TransactionError
 	if result != nil {
 		defer func() {
 			if feeInfo != nil {

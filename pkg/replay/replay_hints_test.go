@@ -104,7 +104,7 @@ func TestReplayHintsAreBoundToTheBlock(t *testing.T) {
 	store := &replayHints
 	recorder := &hintRecorder{
 		commits:  []hintCommit{{solana.Signature{1}, []solana.PublicKey{{9}}}, {solana.Signature{2}, []solana.PublicKey{{8}}}},
-		outcomes: []hintOutcome{{solana.Signature{1}, false, 12}, {solana.Signature{2}, true, 3}, {solana.Signature{3}, true, 1}},
+		outcomes: []hintOutcome{{solana.Signature{1}, false, 12, nil}, {solana.Signature{2}, true, 3, nil}, {solana.Signature{3}, true, 1, nil}},
 	}
 	store.put(999_000_001, &recordedHints{blockhash: [32]byte{7}, recorder: recorder})
 	hints := hintsFor(&b.Block{Slot: 999_000_001, Blockhash: [32]byte{7}})

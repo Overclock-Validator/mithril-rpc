@@ -52,6 +52,9 @@ type txHint struct {
 	// touched lists the non-payer writable accounts a successful transaction
 	// changed.
 	touched []solana.PublicKey
+	// err is a failed transaction's error as the node's replay reported it,
+	// or nil when it was not recorded.
+	err *ReplayHintError
 }
 
 type blockHints struct {
@@ -77,6 +80,7 @@ type hintOutcome struct {
 	signature solana.Signature
 	failed    bool
 	kcu       int32
+	err       *ReplayHintError
 }
 
 // recordedHints is a sealed recorder and the hints built from it on demand.
@@ -90,6 +94,9 @@ type recordedHints struct {
 func (recorded *recordedHints) build() *blockHints {
 	recorded.once.Do(func() {
 		recorder := recorded.recorder
+		if recorder == nil {
+			return
+		}
 		recorder.mu.Lock()
 		defer recorder.mu.Unlock()
 		touched := make(map[solana.Signature][]solana.PublicKey, len(recorder.commits))
@@ -98,7 +105,7 @@ func (recorded *recordedHints) build() *blockHints {
 		}
 		hints := &blockHints{blockhash: recorded.blockhash, bySig: make(map[solana.Signature]txHint, len(recorder.outcomes))}
 		for _, outcome := range recorder.outcomes {
-			hint := txHint{failed: outcome.failed, kcu: outcome.kcu}
+			hint := txHint{failed: outcome.failed, kcu: outcome.kcu, err: outcome.err}
 			if !outcome.failed {
 				hint.touched = touched[outcome.signature]
 			}
@@ -240,15 +247,21 @@ func replayHintsAtCommit(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionC
 }
 
 // replayHintsAtOutcome runs when a transaction's processing is over.
-func replayHintsAtOutcome(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, computeUnits uint64, failed bool) {
+// txErr is the failure as the transaction's execution reported it, when it
+// got that far.
+func replayHintsAtOutcome(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, computeUnits uint64, failed bool, txErr *TransactionError) {
 	if len(tx.Signatures) == 0 {
 		return
 	}
 	signature := tx.Signatures[0]
 	switch hints := slotCtx.ReplayHints.(type) {
 	case *hintRecorder:
+		var hintErr *ReplayHintError
+		if failed {
+			hintErr = newReplayHintError(txErr)
+		}
 		hints.mu.Lock()
-		hints.outcomes = append(hints.outcomes, hintOutcome{signature, failed, int32(computeUnits/1000) + 1})
+		hints.outcomes = append(hints.outcomes, hintOutcome{signature, failed, int32(computeUnits/1000) + 1, hintErr})
 		hints.mu.Unlock()
 	case *hintUse:
 		if hint, known := hints.hints.bySig[signature]; known && failed && !hint.failed {
@@ -257,14 +270,21 @@ func replayHintsAtOutcome(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, com
 	}
 }
 
-// sealReplayHints stores a finished block's hints. A transaction with no
-// outcome has no hint and is later planned and executed as declared.
+// sealReplayHints stores a finished block's hints, once its bank hash has
+// passed the block's own check. A transaction with no outcome has no hint and
+// is later planned and executed as declared.
 func sealReplayHints(slotCtx *sealevel.SlotCtx, block *b.Block) {
 	recorder := hintRecorderOf(slotCtx)
 	if recorder == nil {
 		return
 	}
-	replayHints.put(block.Slot, &recordedHints{blockhash: block.Blockhash, recorder: recorder})
+	recorded := &recordedHints{blockhash: block.Blockhash, recorder: recorder}
+	replayHints.put(block.Slot, recorded)
+	if sink := replayHintSink.Load(); sink != nil {
+		if encoded, err := encodeReplayHints(block, recorded.build()); err == nil {
+			(*sink)(block.Slot, block.Blockhash, encoded)
+		}
+	}
 }
 
 // knownFailure reports whether the node recorded that tx failed.

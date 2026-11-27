@@ -768,7 +768,6 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	start = time.Now()
 	setReplayStage("bankhash")
 	slotCtx.FinalBankhash = bankhash.CalculateBankHash(slotCtx, writableAccts, modifiedAccts, block.ParentBankhash, slotCtx.NumSignatures, block.Blockhash)
-	sealReplayHints(slotCtx, block)
 	metrics.GlobalBlockReplay.BankHash.AddTimingSince(start)
 	if alpenglowClock {
 		footerVerificationStart := time.Now()
@@ -799,6 +798,8 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 			return nil, err
 		}
 	}
+
+	sealReplayHints(slotCtx, block)
 
 	// Bankhash consensus enforcement is handled in the replay loop (not here)
 	// because forkchoice is fed after ProcessBlock returns — checking here would
