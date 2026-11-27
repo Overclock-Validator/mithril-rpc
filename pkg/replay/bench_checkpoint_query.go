@@ -1,7 +1,10 @@
 package replay
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -14,8 +17,11 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
+	bin "github.com/gagliardetto/binary"
+	"github.com/gagliardetto/solana-go"
 )
 
 // Bench only: MITHRIL_BENCH_CHECKPOINT_QUERY=<workers>:<pause ms>:<shred directory>
@@ -71,6 +77,8 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		var answers []answer
 		var failures, wrong, checked, fellBack, failedTargets int
 		var coneFellBack, coneCompared, coneDiffer, fromHistory int
+		sysvarChecked := make(map[uint64]bool)
+		var sysvarBoundaries, sysvarDiffer int
 		defer func() {
 			// Where the memory is once the run is over: what the heap holds
 			// before and after a forced collection, and what the process has
@@ -82,6 +90,9 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			gib := func(v uint64) float64 { return float64(v) / (1 << 30) }
 			mlog.Log.Infof("bench checkpoint query memory: heap in use %.2f GiB before a forced collection, %.2f after; idle heap not returned to the system %.2f GiB; taken from the system %.2f GiB; kept folds hold about %.2f GiB of account versions each",
 				gib(before.HeapAlloc), gib(after.HeapAlloc), gib(after.HeapIdle-after.HeapReleased), gib(after.Sys), gib(keptBytes))
+			if sysvarBoundaries > 0 {
+				mlog.Log.Infof("bench checkpoint query history: Clock and SlotHashes compared at %d fold boundaries, %d differ from the resume record", sysvarBoundaries, sysvarDiffer)
+			}
 			if reason, _ := querier.lastHistoryRefusal.Load().(string); reason != "" || fromHistory > 0 {
 				mlog.Log.Infof("bench checkpoint query history: %d answers from account history (no fold replayed); it declined %d queries, %d of them after trying and not matching the recorded state; last reason: %s",
 					fromHistory, querier.historyDeclined.Load(), querier.historyDisagreed.Load(), reason)
@@ -202,6 +213,19 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				failures++
 				continue
 			}
+			if at := view.ThroughSlot(); !sysvarChecked[at] && db.History() != nil && len(boundaries) > 0 {
+				// Once per boundary: do the Clock and SlotHashes accounts
+				// history holds for the fold's last block equal the ones its
+				// resume record carries? A query's bank relies on that.
+				if same, checkErr := benchHistorySysvarsMatch(ctx, db, view, boundaries[len(boundaries)-1]); checkErr == nil {
+					sysvarChecked[at] = true
+					sysvarBoundaries++
+					if !same {
+						sysvarDiffer++
+						mlog.Log.Infof("bench checkpoint query history: Clock or SlotHashes in history at fold boundary %d differ from its resume record", at)
+					}
+				}
+			}
 			fold, err := view.FoldAfter()
 			if err != nil || fold == nil || len(fold.Bankhashes) == 0 {
 				failures++
@@ -300,4 +324,35 @@ func sameTransactionAnswer(a, b *TransactionReplay) bool {
 	return a.Fee == b.Fee && a.ComputeUnitsConsumed == b.ComputeUnitsConsumed && string(a.Error) == string(b.Error) &&
 		reflect.DeepEqual(a.AccountKeys, b.AccountKeys) && reflect.DeepEqual(a.PreBalances, b.PreBalances) && reflect.DeepEqual(a.PostBalances, b.PostBalances) &&
 		reflect.DeepEqual(a.LogMessages, b.LogMessages) && reflect.DeepEqual(a.InnerInstructions, b.InnerInstructions) && reflect.DeepEqual(a.ReturnData, b.ReturnData)
+}
+
+// benchHistorySysvarsMatch compares the Clock and SlotHashes accounts account
+// history holds as of a fold boundary with the ones the boundary's resume
+// record carries. It fails when history cannot be read at that slot.
+func benchHistorySysvarsMatch(ctx context.Context, db *accountsdb.AccountsDb, boundary *accountsdb.CheckpointView, newest uint64) (bool, error) {
+	var record state.ResumeContext
+	if err := json.Unmarshal(boundary.ResumeContext(), &record); err != nil {
+		return false, err
+	}
+	latest, err := db.OpenCheckpointView(newest)
+	if err != nil {
+		return false, err
+	}
+	source := &historyAccounts{store: db.History(), view: latest}
+	sysvars, err := source.at(ctx, boundary.ThroughSlot(), []solana.PublicKey{sealevel.SysvarClockAddr, sealevel.SysvarSlotHashesAddr})
+	if err != nil {
+		return false, err
+	}
+	if sysvars[0] == nil || sysvars[1] == nil {
+		return false, nil
+	}
+	clock, err := base64.StdEncoding.DecodeString(record.Clock)
+	if err != nil {
+		return false, err
+	}
+	var held sealevel.SysvarSlotHashes
+	if err := held.UnmarshalWithDecoder(bin.NewBinDecoder(sysvars[1].Data)); err != nil {
+		return false, err
+	}
+	return bytes.Equal(clock, sysvars[0].Data) && reflect.DeepEqual(held, DecodeSlotHashes(record.SlotHashes)), nil
 }
