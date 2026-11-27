@@ -1,11 +1,15 @@
 package replay
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -84,4 +88,18 @@ func TestKeptFoldsBuildOnceAndForgetTheOldest(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, built)
 	require.Equal(t, uint64(400), fold.Boundary())
+}
+
+// Queries take turns: a second one waits for the first, and gives up with its
+// context.
+func TestCheckpointQueriesRunOneAtATime(t *testing.T) {
+	q := &CheckpointQuerier{DB: &accountsdb.AccountsDb{}, Persisted: &state.MithrilState{}, ShredDir: "x", Workers: 1}
+	q.turnOnce.Do(func() { q.turn = make(chan struct{}, 1) })
+	q.turn <- struct{}{} // a query is running
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err := q.ReplayTransaction(ctx, 1, solana.Signature{1})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Len(t, q.turn, 1, "the running query still holds the turn")
 }

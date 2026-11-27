@@ -42,7 +42,9 @@ type CheckpointQuerier struct {
 	Persisted *state.MithrilState
 	// ShredDir holds the spooled shred files of the slots to replay.
 	ShredDir string
-	// Workers is the transaction parallelism of the private replay.
+	// Workers is the transaction parallelism of the private replay. A node
+	// answering RPC queries beside its own replay should use 1, so queries
+	// never take more than one core from it.
 	Workers int
 	// NoHints replays every block as declared (measurement and fallback).
 	NoHints bool
@@ -55,6 +57,10 @@ type CheckpointQuerier struct {
 	WholeBlocks bool
 
 	kept keptFolds
+	// turn admits one query at a time: queries queue instead of running
+	// side by side, so together they use no more than Workers cores.
+	turnOnce sync.Once
+	turn     chan struct{}
 }
 
 // TransactionReplay is what a transaction did, as replayed.
@@ -92,9 +98,10 @@ type TransactionReplay struct {
 	// UsedHints reports whether stored hints sped the replay up; FellBack is
 	// set when a hinted attempt disagreed and the query ran again without.
 	UsedHints, FellBack bool
-	// Setup is opening the checkpoint and building the starting bank; Replay
-	// is executing the blocks; Total is the whole query.
-	Setup, Replay, Total time.Duration
+	// Queued is the wait behind earlier queries; Setup is opening the
+	// checkpoint and building the starting bank; Replay is executing the
+	// blocks; Total is the whole query, the wait included.
+	Queued, Setup, Replay, Total time.Duration
 }
 
 // ReplayTransaction replays up to the transaction's block and returns what it
@@ -104,6 +111,14 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 		return nil, errors.New("checkpoint query needs a store, the node's persisted state, a shred directory and workers")
 	}
 	start := time.Now()
+	q.turnOnce.Do(func() { q.turn = make(chan struct{}, 1) })
+	select {
+	case q.turn <- struct{}{}:
+		defer func() { <-q.turn }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	queued := time.Since(start)
 	attempt := q.attempt
 	if q.KeepFolds > 0 {
 		attempt = q.attemptKept
@@ -117,7 +132,7 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 		}
 	}
 	if result != nil {
-		result.Total = time.Since(start)
+		result.Queued, result.Total = queued, time.Since(start)
 	}
 	return result, err
 }
