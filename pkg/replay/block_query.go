@@ -60,6 +60,11 @@ type BlockReplay struct {
 	// Replay running the block (and the fold before it); Check the
 	// comparison with the recorded state.
 	Queued, Setup, Replay, Check, Total time.Duration
+	// AccountReads is the time the run spent reading accounts as of the
+	// block's parent (summed over workers), in ReadCalls calls for
+	// AccountsRead accounts. History path only.
+	AccountReads            time.Duration
+	AccountsRead, ReadCalls int
 }
 
 var errBlockDisagrees = errors.New("a block replayed from account history did not match the recorded state")
@@ -341,6 +346,8 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 		return nil, fmt.Errorf("slot %d: %w", slot, err)
 	}
 	result.Replay = time.Since(replayStart)
+	tail := from.replay.tail
+	result.AccountReads, result.AccountsRead, result.ReadCalls = time.Duration(tail.readNanos.Load()), int(tail.readKeys.Load()), int(tail.readCalls.Load())
 
 	checkStart := time.Now()
 	// Every account the run wrote, against account history as of the block.

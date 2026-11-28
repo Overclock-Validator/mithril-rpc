@@ -8,6 +8,8 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -46,6 +48,9 @@ type checkpointTail struct {
 	fetched sync.Map
 	// deltas, when set, sizes each block's changes (bench).
 	deltas *deltaStats
+	// readNanos, readKeys and readCalls count the boundary reads that went
+	// to the store or to account history (time summed over callers).
+	readNanos, readKeys, readCalls atomic.Int64
 
 	// versions, when kept, lists every version each account got during the
 	// replay, oldest first, so the state after any replayed slot can be read
@@ -120,11 +125,15 @@ func (t *checkpointTail) boundary(ctx context.Context, keys []solana.PublicKey, 
 	}
 	var loaded []*accounts.Account
 	var err error
+	readStart := time.Now()
 	if t.load != nil {
 		loaded, err = t.load(ctx, lookups)
 	} else {
 		loaded, _, err = t.view.LoadAccounts(ctx, lookups)
 	}
+	t.readNanos.Add(int64(time.Since(readStart)))
+	t.readKeys.Add(int64(len(lookups)))
+	t.readCalls.Add(1)
 	if err != nil {
 		return err
 	}
