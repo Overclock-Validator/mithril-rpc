@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	a "github.com/Overclock-Validator/mithril/pkg/addresses"
+	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
@@ -141,12 +143,43 @@ func TestConeCheckComparesWhatTheTargetLeft(t *testing.T) {
 		return &sealevel.SlotCtx{Accounts: set}
 	}
 	cone := &blockCone{final: []solana.PublicKey{key, closed}}
-	require.NoError(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}), 12, kept.recordedAt(12)))
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{9}}), 12, kept.recordedAt(12)), errConeDisagrees)
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 8, Data: []byte{2}}), 12, kept.recordedAt(12)), errConeDisagrees)
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}, &accounts.Account{Key: closed, Lamports: 1}), 12, kept.recordedAt(12)), errConeDisagrees)
+	require.NoError(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}), &b.Block{Slot: 12}, kept.recordedAt(12)))
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{9}}), &b.Block{Slot: 12}, kept.recordedAt(12)), errConeDisagrees)
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 8, Data: []byte{2}}), &b.Block{Slot: 12}, kept.recordedAt(12)), errConeDisagrees)
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 7, Data: []byte{2}}, &accounts.Account{Key: closed, Lamports: 1}), &b.Block{Slot: 12}, kept.recordedAt(12)), errConeDisagrees)
 	// No recorded change at the slot means the hint and the kept state differ.
-	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 5, Data: []byte{1}}), 11, kept.recordedAt(11)), errConeDisagrees)
+	require.ErrorIs(t, cone.check(bank(&accounts.Account{Key: key, Lamports: 5, Data: []byte{1}}), &b.Block{Slot: 11}, kept.recordedAt(11)), errConeDisagrees)
+}
+
+// The block pays its fees and vote rewards and empties the incinerator after
+// its transactions: what is recorded for those accounts is not what the
+// target left, so they are not compared.
+func TestConeCheckLeavesOutAccountsTheBlockChangesAfterItsTransactions(t *testing.T) {
+	leader, voter, other := solana.PublicKey{1}, solana.PublicKey{2}, solana.PublicKey{3}
+	kept := &checkpointTail{overlay: accounts.NewWorkingSet(), versions: make(map[solana.PublicKey][]accountVersion)}
+	kept.Add(12, []*accounts.Account{
+		{Key: leader, Lamports: 105},
+		{Key: voter, Lamports: 51, Owner: a.VoteProgramAddr},
+		{Key: a.IncineratorAddr},
+		{Key: other, Lamports: 9},
+	}, nil)
+	set := accounts.NewMemAccounts()
+	for _, acct := range []*accounts.Account{
+		{Key: leader, Lamports: 100},
+		{Key: voter, Lamports: 50, Owner: a.VoteProgramAddr},
+		{Key: a.IncineratorAddr, Lamports: 3},
+		{Key: other, Lamports: 9},
+	} {
+		key := [32]byte(acct.Key)
+		require.NoError(t, set.SetAccount(&key, acct))
+	}
+	slotCtx := &sealevel.SlotCtx{Accounts: set}
+	cone := &blockCone{final: []solana.PublicKey{leader, voter, a.IncineratorAddr, other}}
+	require.NoError(t, cone.check(slotCtx, &b.Block{Slot: 12, Leader: leader}, kept.recordedAt(12)))
+	require.Equal(t, 3, cone.unchecked)
+	require.Equal(t, []solana.PublicKey{leader, voter, a.IncineratorAddr}, cone.uncheckedDiffer)
+	// With another leader the fee account is compared like any other.
+	require.ErrorIs(t, cone.check(slotCtx, &b.Block{Slot: 12, Leader: solana.PublicKey{9}}, kept.recordedAt(12)), errConeDisagrees)
 }
 
 // A cone replay holds every executed transaction to its recorded outcome and

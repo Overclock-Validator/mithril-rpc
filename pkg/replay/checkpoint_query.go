@@ -137,6 +137,12 @@ type TransactionReplay struct {
 	// ones a cone replay executed in full, the target included; ConeSkipped
 	// the recorded failures in the cone, whose fee alone was applied.
 	BlockTransactions, ConeExecuted, ConeSkipped int
+	// ConeUnchecked counts the accounts the target wrote that were not
+	// compared with the recorded state because the block changes them after
+	// its transactions (fees, vote rewards, the incinerator).
+	ConeUnchecked int
+	// ConeUncheckedDiffer lists the ones the block did change.
+	ConeUncheckedDiffer []solana.PublicKey
 	// KeptFoldBytes estimates the memory the kept fold holds.
 	KeptFoldBytes uint64
 	// UsedHints reports whether stored hints sped the replay up; FellBack is

@@ -227,8 +227,16 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				return true
 			}
 		}
+		// MITHRIL_BENCH_CHECKPOINT_QUERY_SLOT=<slot> asks once, as soon as the
+		// slot is folded, for every transaction of that slot (untimed) and
+		// reports each answer account history tried and could not match.
+		everySlot, _ := strconv.ParseUint(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_SLOT"), 10, 64)
 		for ctx.Err() == nil {
 			boundaries, err := db.CheckpointBoundaries()
+			if everySlot != 0 && err == nil && len(boundaries) > 0 && boundaries[len(boundaries)-1] >= everySlot {
+				benchQueryEverySlotTransaction(ctx, querier, shredDir, everySlot)
+				everySlot = 0
+			}
 			// Folds with a settled fold after them whose shreds are here.
 			var usable []uint64
 			if err == nil {
@@ -392,4 +400,60 @@ func benchHistorySysvarsMatch(ctx context.Context, db *accountsdb.AccountsDb, bo
 		return false, err
 	}
 	return bytes.Equal(clock, sysvars[0].Data) && reflect.DeepEqual(held, DecodeSlotHashes(record.SlotHashes)), nil
+}
+
+// benchQueryEverySlotTransaction asks for every transaction of one slot and
+// reports how account history answered them.
+func benchQueryEverySlotTransaction(ctx context.Context, querier *CheckpointQuerier, shredDir string, slot uint64) {
+	packets, err := turbine.ReadSpoolFile(filepath.Join(shredDir, turbine.SpoolFileName(slot)))
+	if err != nil {
+		mlog.Log.Infof("bench checkpoint query slot %d: %v", slot, err)
+		return
+	}
+	block, err := turbine.BlockFromSpooledPackets(slot, packets)
+	if err != nil {
+		mlog.Log.Infof("bench checkpoint query slot %d: %v", slot, err)
+		return
+	}
+	var asked, fromHistory, failed, unchecked, withUnchecked, notMatched, differ, shown int
+	collector, vote, _ := transactionFeeCollector(block)
+	for i, tx := range block.Transactions {
+		if ctx.Err() != nil {
+			return
+		}
+		if tx == nil || len(tx.Signatures) == 0 {
+			continue
+		}
+		asked++
+		before := querier.historyDisagreed.Load()
+		result, err := querier.ReplayTransaction(ctx, slot, tx.Signatures[0])
+		if querier.historyDisagreed.Load() != before {
+			notMatched++
+		}
+		if querier.historyDisagreed.Load() != before && notMatched <= 20 {
+			reason, _ := querier.lastHistoryDisagreement.Load().(string)
+			mlog.Log.Infof("bench checkpoint query slot %d: transaction %d not matched by account history: %s", slot, i, reason)
+		}
+		if err != nil {
+			failed++
+			continue
+		}
+		if result.FromHistory {
+			fromHistory++
+		}
+		if result.ConeUnchecked > 0 {
+			withUnchecked++
+			unchecked += result.ConeUnchecked
+		}
+		for _, key := range result.ConeUncheckedDiffer {
+			differ++
+			if shown < 20 {
+				shown++
+				mlog.Log.Infof("bench checkpoint query slot %d: transaction %d wrote %s, which the block changed after its transactions (block leader %s, fee collector %s, leader vote account %s)",
+					slot, i, key, block.Leader, collector, vote)
+			}
+		}
+	}
+	mlog.Log.Infof("bench checkpoint query slot %d: asked for all %d transactions: %d answered from account history, %d failures, %d tried by history and not matched; %d answers left %d accounts out of the comparison (ones the block may change after its transactions), %d of which it did change",
+		slot, asked, fromHistory, failed, notMatched, withUnchecked, unchecked, differ)
 }

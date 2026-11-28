@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	a "github.com/Overclock-Validator/mithril/pkg/addresses"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
@@ -68,6 +69,12 @@ type blockCone struct {
 	// final lists the accounts the target wrote that no later transaction of
 	// the block writes.
 	final []solana.PublicKey
+	// unchecked counts the accounts of final that check left out because
+	// the block may change them after its transactions.
+	unchecked int
+	// uncheckedDiffer lists the left-out accounts whose recorded state is
+	// in fact not what the target left.
+	uncheckedDiffer []solana.PublicKey
 }
 
 // coneWrites returns the accounts a transaction really writes, by its hint.
@@ -203,19 +210,53 @@ func sameAccountState(a, b *accounts.Account) bool {
 	return a.Lamports == b.Lamports && a.Owner == b.Owner && a.Executable == b.Executable && bytes.Equal(a.Data, b.Data)
 }
 
+// changedAfterTransactions reports whether the block may change an account
+// once its transactions are done, in the end-of-block phases a cone run
+// leaves out. Such an account's recorded state after the block is not what
+// the target left, so it cannot be compared:
+//
+//   - the account the block's fees are paid to (the leader, or its vote
+//     account's revenue collector) and the leader's vote account;
+//   - any vote account, which the block's vote rewards may credit;
+//   - the incinerator, emptied at the end of every block.
+func changedAfterTransactions(block *b.Block, key solana.PublicKey, got, want *accounts.Account) bool {
+	if key == a.IncineratorAddr || key == block.Leader {
+		return true
+	}
+	if collector, vote, err := transactionFeeCollector(block); err == nil && (key == collector || key == vote) {
+		return true
+	}
+	for _, acct := range []*accounts.Account{got, want} {
+		if acct != nil && acct.Owner == a.VoteProgramAddr {
+			return true
+		}
+	}
+	return false
+}
+
 // check compares the accounts the target left with the recorded state after
 // the block. recorded returns an account as the node's own replay left it at
 // the end of the block (nil for a closed or absent account), and false when
-// nothing is recorded for it there.
-func (cone *blockCone) check(slotCtx *sealevel.SlotCtx, slot uint64, recorded func(solana.PublicKey) (*accounts.Account, bool)) error {
+// nothing is recorded for it there. An account the block may change after
+// its transactions is left out and counted in cone.unchecked.
+func (cone *blockCone) check(slotCtx *sealevel.SlotCtx, block *b.Block, recorded func(solana.PublicKey) (*accounts.Account, bool)) error {
+	slot := block.Slot
+	cone.unchecked, cone.uncheckedDiffer = 0, nil
 	for _, key := range cone.final {
 		want, known := recorded(key)
-		if !known {
-			return fmt.Errorf("%w: %s has no recorded state at slot %d", errConeDisagrees, key, slot)
-		}
 		got, err := slotCtx.GetAccountShared(key)
 		if err != nil {
 			got = nil
+		}
+		if changedAfterTransactions(block, key, got, want) {
+			cone.unchecked++
+			if !known || !sameAccountState(got, want) {
+				cone.uncheckedDiffer = append(cone.uncheckedDiffer, key)
+			}
+			continue
+		}
+		if !known {
+			return fmt.Errorf("%w: %s has no recorded state at slot %d", errConeDisagrees, key, slot)
 		}
 		if !sameAccountState(got, want) {
 			return fmt.Errorf("%w: %s at slot %d", errConeDisagrees, key, slot)

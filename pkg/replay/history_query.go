@@ -350,7 +350,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	for i, key := range cone.final {
 		recorded[key] = after[i]
 	}
-	if err := cone.check(slotCtx, slot, func(key solana.PublicKey) (*accounts.Account, bool) {
+	if err := cone.check(slotCtx, block, func(key solana.PublicKey) (*accounts.Account, bool) {
 		acct, known := recorded[key]
 		return acct, known
 	}); err != nil {
@@ -362,5 +362,6 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	result.Replay = time.Since(replayStart)
 	result.UsedHints, result.FromCone = true, true
 	result.BlockTransactions, result.ConeExecuted, result.ConeSkipped = len(block.Transactions), cone.executed, cone.skipped
+	result.ConeUnchecked, result.ConeUncheckedDiffer = cone.unchecked, cone.uncheckedDiffer
 	return result, nil
 }
