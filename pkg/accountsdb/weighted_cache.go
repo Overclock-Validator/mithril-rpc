@@ -43,6 +43,17 @@ func (c *WeightedCache[K, V]) Set(key K, value V) bool {
 	return true
 }
 
+// SetIfAbsent caches value only when the key has no value, in one step. It
+// reports whether value is now the cached one. A value Set would refuse is
+// not cached, and leaves any prior value in place.
+func (c *WeightedCache[K, V]) SetIfAbsent(key K, value V) bool {
+	if w := uint64(c.weigh(key, value)); w > c.maxWeight/10 && w > 1 {
+		return false
+	}
+	_, stored := c.cache.SetIfAbsent(key, value)
+	return stored
+}
+
 func (c *WeightedCache[K, V]) Has(key K) bool {
 	_, ok := c.cache.GetEntryQuietly(key)
 	return ok

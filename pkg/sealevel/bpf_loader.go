@@ -1590,7 +1590,10 @@ func addProgramToCache(execCtx *ExecutionCtx, programAddr solana.PublicKey, entr
 	// older version than the node's own replay is using. It may fill an
 	// empty slot of the shared cache, but never replaces an entry: that
 	// would make the node's replay compile its version again.
-	if execCtx.SlotCtx.PrivateReplay && execCtx.SlotCtx.AccountsDb.ProgramCached(programAddr) {
+	if execCtx.SlotCtx.PrivateReplay {
+		if execCtx.SlotCtx.AccountsDb.AddProgramToCacheIfAbsent(programAddr, entry) {
+			execCtx.SlotCtx.RecordProgramCacheAdd(programAddr)
+		}
 		return
 	}
 	execCtx.SlotCtx.AccountsDb.AddProgramToCache(programAddr, entry)

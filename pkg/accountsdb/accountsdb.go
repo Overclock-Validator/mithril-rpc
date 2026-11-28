@@ -365,6 +365,14 @@ func (accountsDb *AccountsDb) AddProgramToCache(pubkey solana.PublicKey, program
 	accountsDb.ProgramCache.Set(pubkey, programEntry)
 }
 
+// AddProgramToCacheIfAbsent caches the program only when the cache holds no
+// entry for it, in one step, and reports whether it did.
+func (accountsDb *AccountsDb) AddProgramToCacheIfAbsent(pubkey solana.PublicKey, programEntry *ProgramCacheEntry) bool {
+	accountsDb.programCacheMu.RLock()
+	defer accountsDb.programCacheMu.RUnlock()
+	return accountsDb.ProgramCache.SetIfAbsent(pubkey, programEntry)
+}
+
 func (accountsDb *AccountsDb) RemoveProgramFromCache(pubkey solana.PublicKey) {
 	accountsDb.programCacheMu.RLock()
 	defer accountsDb.programCacheMu.RUnlock()
