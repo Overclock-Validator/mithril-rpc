@@ -774,6 +774,11 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 		footerVerificationStart := time.Now()
 		footerVerificationErr := verifyAlpenglowBlockFooter(slotCtx, block, alpenglowClock)
 		metrics.GlobalBlockReplay.AlpenglowFooterVerification.AddTimingSince(footerVerificationStart)
+		if footerVerificationErr != nil && block.PrivateReplay {
+			// A side replay's mismatch is its caller's to handle: no
+			// consensus artifact, and no say in the node's work-ahead state.
+			return nil, footerVerificationErr
+		}
 		if footerVerificationErr != nil {
 			writeFooterBankhashMismatchArtifact(footerVerificationErr, block, slotCtx, writableAccts, modifiedAccts)
 			// If this is the replay of a slot whose first attempt, with early
