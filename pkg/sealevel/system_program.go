@@ -1323,7 +1323,7 @@ func transferInternal(execCtx *ExecutionCtx, fromAcctIdx uint64, toAcctIdx uint6
 
 	if lamports > from.Lamports() {
 		if execCtx.Log != nil && !execCtx.SkipStableLogs {
-			execCtx.Log.Log(fmt.Sprintf("Transfer: insufficient lamports %d, need %d", from.Lamports(), lamports))
+			execCtx.logMessage(fmt.Sprintf("Transfer: insufficient lamports %d, need %d", from.Lamports(), lamports))
 		}
 		return SystemProgErrResultWithNegativeLamports
 	}
@@ -1474,6 +1474,7 @@ func SystemProgramWithdrawNonceAccount(execCtx *ExecutionCtx, instrCtx *Instruct
 		if lamports == from.Lamports() {
 			durableNonce := durableNonce(execCtx.SlotCtx.LastBlockhash)
 			if durableNonce == state.DurableNonce {
+				execCtx.logMessage("Withdraw nonce account: nonce can only advance once per slot")
 				return SystemProgErrNonceBlockhashNotExpired
 			}
 			nonceStateVersions.Deinitialize()
@@ -1557,6 +1558,7 @@ func SystemProgramAdvanceNonceAccount(execCtx *ExecutionCtx, acct *BorrowedAccou
 	rbh := execCtx.SlotCtx.LastBlockhash
 	nextDurableNonce := durableNonce(rbh)
 	if state.DurableNonce == nextDurableNonce {
+		execCtx.logMessage("Advance nonce account: nonce can only advance once per slot")
 		return SystemProgErrNonceBlockhashNotExpired
 	}
 

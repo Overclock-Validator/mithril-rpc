@@ -26,3 +26,11 @@ func (execCtx *ExecutionCtx) logReturn(program solana.PublicKey) {
 		execCtx.Log.Log("Program return: " + program.String() + " " + base64.StdEncoding.EncodeToString(data))
 	}
 }
+
+// logMessage writes a native program's own diagnostic line, as Agave's
+// ic_msg does, when the caller records logs.
+func (execCtx *ExecutionCtx) logMessage(message string) {
+	if execCtx.Log != nil && !execCtx.SkipStableLogs {
+		execCtx.Log.Log(message)
+	}
+}

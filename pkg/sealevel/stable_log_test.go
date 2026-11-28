@@ -38,3 +38,14 @@ func TestLogReturnNamesTheExecutingProgram(t *testing.T) {
 	execCtx.logReturn(solana.PublicKey{7})
 	require.Empty(t, recorder.Logs)
 }
+
+// A native program's diagnostic line is written only when logs are recorded.
+func TestLogMessageRespectsSkipStableLogs(t *testing.T) {
+	recorder := &LogRecorder{}
+	execCtx := &ExecutionCtx{Log: recorder}
+	execCtx.logMessage("Transfer: insufficient lamports 1, need 2")
+	require.Equal(t, []string{"Transfer: insufficient lamports 1, need 2"}, recorder.Logs)
+	execCtx.SkipStableLogs = true
+	execCtx.logMessage("dropped")
+	require.Len(t, recorder.Logs, 1)
+}
