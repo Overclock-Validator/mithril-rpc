@@ -2699,6 +2699,13 @@ postBootstrap:
 			klog.Fatalf("unable to start RPC server: %v", err)
 		}
 		rpcServer.InitTransactionHistory(historyStore)
+		if historyStore == nil && rpcAccountHistory && replay.ReplayHintsEnabled() {
+			// No stored transaction history: getTransaction executes the
+			// transaction again on account history, one query at a time on
+			// one thread. It covers folded blocks whose shreds are still in
+			// the spool.
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), Workers: 1})
+		}
 		if historySession != nil {
 			historySession.SetWatch(rpcWatch)
 			rpcServer.SetHistoryRecorderStatus(historySession.Status)

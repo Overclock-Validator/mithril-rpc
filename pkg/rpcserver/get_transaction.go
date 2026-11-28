@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
+	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
@@ -36,11 +37,14 @@ func (server *RpcServer) GetTransaction(ctx context.Context, p jsonrpc.RawParams
 	if err != nil {
 		return nil, err
 	}
-	if server.transactionHistory == nil {
+	if server.transactionHistory == nil && server.transactionReplayer == nil {
 		return nil, &transactionHistoryNotAvailableError{}
 	}
 	if err := acquireHistoryResponse(ctx); err != nil {
 		return nil, err
+	}
+	if server.transactionHistory == nil {
+		return server.replayedTransaction(ctx, signature, config)
 	}
 	summary, record, found, err := server.readTransactionHistoryTransaction(ctx, signature)
 	if err != nil || !found {
@@ -54,6 +58,46 @@ func (server *RpcServer) GetTransaction(ctx context.Context, p jsonrpc.RawParams
 		return nil, err
 	}
 	return &GetTransactionResp{historyTransactionResponse: transaction, Slot: summary.Slot, BlockTime: summary.BlockTime}, nil
+}
+
+// TransactionReplayer answers for a past transaction by executing it again
+// on the state before its block (replay.CheckpointQuerier). A nil result with
+// a nil error means no folded block holds the transaction.
+type TransactionReplayer interface {
+	FindTransaction(ctx context.Context, signature solana.Signature) (*replay.TransactionReplay, error)
+}
+
+// InitTransactionReplayer makes getTransaction answer by replay when the node
+// stores no transaction history. Set before the HTTP server starts. It covers
+// folded blocks whose shreds the node still holds.
+func (server *RpcServer) InitTransactionReplayer(replayer TransactionReplayer) {
+	server.transactionReplayer = replayer
+	if replayer != nil && server.transactionHistoryResponses == nil {
+		server.transactionHistoryResponses = make(chan struct{}, 2)
+	}
+}
+
+func (server *RpcServer) replayedTransaction(ctx context.Context, signature solana.Signature, config blockHistoryConfig) (*GetTransactionResp, error) {
+	result, err := server.transactionReplayer.FindTransaction(ctx, signature)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		// Not a "not found": the index is incomplete, a candidate block
+		// could not be read, or the replay could not start.
+		return nil, fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, err)
+	}
+	if result == nil {
+		return nil, nil
+	}
+	if result.RecordErr != nil {
+		return nil, fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, result.RecordErr)
+	}
+	transaction, err := encodeHistoryTransaction(result.Record, config.encoding, config.maxVersion)
+	if err != nil {
+		return nil, err
+	}
+	return &GetTransactionResp{historyTransactionResponse: transaction, Slot: result.Slot, BlockTime: result.BlockTime}, nil
 }
 
 func decodeTransactionHistoryConfig(params []json.RawMessage) (blockHistoryConfig, error) {

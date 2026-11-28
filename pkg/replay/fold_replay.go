@@ -195,6 +195,7 @@ func (fold *FoldReplay) transaction(ctx context.Context, q *CheckpointQuerier, s
 		}
 		if err == nil {
 			err = result.take(capture)
+			result.stamp(slotCtx)
 		}
 		switch {
 		case err == nil:

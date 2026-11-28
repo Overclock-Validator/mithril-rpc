@@ -359,6 +359,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	if err := result.take(capture); err != nil {
 		return nil, err
 	}
+	result.stamp(slotCtx)
 	result.Replay = time.Since(replayStart)
 	result.UsedHints, result.FromCone = true, true
 	result.BlockTransactions, result.ConeExecuted, result.ConeSkipped = len(block.Transactions), cone.executed, cone.skipped

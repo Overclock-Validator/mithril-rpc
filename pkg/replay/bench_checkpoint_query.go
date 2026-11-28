@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -79,6 +80,10 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		var failures, wrong, checked, fellBack, failedTargets int
 		var coneFellBack, coneCompared, coneDiffer, fromHistory int
 		var historyAnswers []*TransactionReplay
+		// MITHRIL_BENCH_CHECKPOINT_QUERY_BYSIG=1 asks by signature alone.
+		bySignature := os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_BYSIG") == "1"
+		var sigAsked, sigWrongSlot, sigNoRecord, sigNoTime, sigMadeUpFound int
+		var sigLastNoRecord string
 		sysvarChecked := make(map[uint64]bool)
 		var sysvarBoundaries, sysvarDiffer int
 		defer func() {
@@ -129,6 +134,10 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 					part("cone accounts read (count, not ms)", func(a *TransactionReplay) time.Duration { return time.Duration(a.ConeAccounts) * time.Millisecond }),
 					part("of which transaction loop", func(a *TransactionReplay) time.Duration { return a.ConeLoop }),
 					part("compare with history", func(a *TransactionReplay) time.Duration { return a.Replay - a.HistoryExecute }))
+			}
+			if bySignature {
+				mlog.Log.Infof("bench checkpoint query by signature: %d found through the signature index, %d at another slot than the block they were picked from, %d without a getTransaction record (last reason: %s), %d without a block time; %d made-up signatures sharing the first 8 bytes were wrongly found",
+					sigAsked, sigWrongSlot, sigNoRecord, sigLastNoRecord, sigNoTime, sigMadeUpFound)
 			}
 			if reason, _ := querier.lastHistoryDisagreement.Load().(string); reason != "" {
 				mlog.Log.Infof("bench checkpoint query history: last result that did not match: %s", reason)
@@ -292,7 +301,36 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			if len(target.Signatures) == 0 {
 				continue
 			}
-			result, err := querier.ReplayTransaction(ctx, slot, target.Signatures[0])
+			var result *TransactionReplay
+			if bySignature {
+				// As getTransaction does: the slot comes from the index.
+				result, err = querier.FindTransaction(ctx, target.Signatures[0])
+				if err == nil && result == nil {
+					err = errors.New("the signature index does not have it")
+				}
+				if err == nil {
+					sigAsked++
+					if result.Slot != slot {
+						sigWrongSlot++
+					}
+					if result.RecordErr != nil {
+						sigNoRecord++
+						sigLastNoRecord = result.RecordErr.Error()
+					}
+					if result.BlockTime == nil {
+						sigNoTime++
+					}
+					// A made-up signature sharing the first eight bytes
+					// must not be found.
+					madeUp := target.Signatures[0]
+					madeUp[63] ^= 0xff
+					if other, otherErr := querier.FindTransaction(ctx, madeUp); other != nil || (otherErr != nil && !errors.Is(otherErr, ErrSignatureIndexIncomplete)) {
+						sigMadeUpFound++
+					}
+				}
+			} else {
+				result, err = querier.ReplayTransaction(ctx, slot, target.Signatures[0])
+			}
 			if err != nil {
 				if ctx.Err() == nil {
 					failures++

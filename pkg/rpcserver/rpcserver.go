@@ -132,6 +132,7 @@ type RpcServer struct {
 	voteRecordsOnce             sync.Once
 	voteRecords                 rootedVoteRecordCache
 	transactionHistory          *transactionhistory.Store
+	transactionReplayer         TransactionReplayer
 	historyRecorderStatus       func() (bool, string)
 	historyWatched              atomic.Int64
 	transactionHistoryReads     chan struct{}
@@ -611,7 +612,7 @@ func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), queryResponseKey{}, queryResponse))
 	}
 	var historyResponse *historyResponseOwner
-	if rpcServer.transactionHistory != nil {
+	if rpcServer.transactionHistoryResponses != nil {
 		historyResponse = newResponseOwner(r.Context(), w, rpcServer.transactionHistoryResponses, deadline)
 		r = r.WithContext(context.WithValue(r.Context(), historyResponseKey{}, historyResponse))
 	}

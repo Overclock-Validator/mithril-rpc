@@ -27,7 +27,7 @@ func (rpcServer *RpcServer) InitTransactionResults(cache *txstatus.ResultCache) 
 }
 
 func (rpcServer *RpcServer) requiresHTTPOnly() bool {
-	return rpcServer.transactionHistory != nil || rpcServer.resultCache != nil
+	return rpcServer.transactionHistory != nil || rpcServer.transactionReplayer != nil || rpcServer.resultCache != nil
 }
 
 type rpcServerLifecycle struct {

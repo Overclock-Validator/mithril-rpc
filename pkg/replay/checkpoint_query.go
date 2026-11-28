@@ -13,7 +13,10 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
+	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
+	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 )
 
@@ -110,6 +113,12 @@ type TransactionReplay struct {
 	LogMessages          []string
 	InnerInstructions    []InnerInstructionsList
 	ReturnData           *TransactionReturnData
+	// Record is the answer in the form transaction history stores and
+	// getTransaction encodes; RecordErr says why there is none.
+	Record    transactionhistory.Record
+	RecordErr error
+	// BlockTime is the block's clock, when the replay had it at hand.
+	BlockTime *int64
 
 	// FromKeptFold is set when the answer came from a fold kept in memory;
 	// BuiltFold when this query was the one that replayed and kept it.
@@ -261,7 +270,23 @@ func (result *TransactionReplay) take(capture *blockMetadataCapture) error {
 	}
 	result.AccountKeys, result.PreBalances, result.PostBalances = record.AccountKeys, record.PreBalances, record.PostBalances
 	result.LogMessages, result.InnerInstructions, result.ReturnData = record.LogMessages, record.InnerInstructions, record.ReturnData
+	result.Record, result.RecordErr = record.historyRecord()
 	return nil
+}
+
+// stamp records the block's time from the clock the replay left.
+func (result *TransactionReplay) stamp(slotCtx *sealevel.SlotCtx) {
+	if slotCtx == nil {
+		return
+	}
+	acct, err := slotCtx.GetAccountShared(sealevel.SysvarClockAddr)
+	if err != nil || acct == nil {
+		return
+	}
+	var clock sealevel.SysvarClock
+	if clock.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)) == nil && clock.Slot == result.Slot {
+		result.BlockTime = &clock.UnixTimestamp
+	}
 }
 
 func (q *CheckpointQuerier) attempt(ctx context.Context, slot uint64, signature solana.Signature, hints bool) (*TransactionReplay, error) {

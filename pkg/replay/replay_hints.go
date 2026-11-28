@@ -42,6 +42,9 @@ import (
 // MITHRIL_REPLAY_HINTS=1 turns recording on (experimental).
 var replayHintsEnabled = os.Getenv("MITHRIL_REPLAY_HINTS") == "1"
 
+// ReplayHintsEnabled reports whether this node records replay hints.
+func ReplayHintsEnabled() bool { return replayHintsEnabled }
+
 // replayHintSlots bounds the hints kept in memory.
 const replayHintSlots = 1024
 
