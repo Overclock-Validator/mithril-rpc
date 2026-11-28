@@ -73,8 +73,8 @@ type blockCone struct {
 	// the block may change them after its transactions.
 	unchecked int
 	// uncheckedDiffer lists the left-out accounts whose recorded state is
-	// in fact not what the target left.
-	uncheckedDiffer []solana.PublicKey
+	// in fact not what the target left, each with why it was left out.
+	uncheckedDiffer []string
 }
 
 // coneWrites returns the accounts a transaction really writes, by its hint.
@@ -219,19 +219,27 @@ func sameAccountState(a, b *accounts.Account) bool {
 //     account's revenue collector) and the leader's vote account;
 //   - any vote account, which the block's vote rewards may credit;
 //   - the incinerator, emptied at the end of every block.
-func changedAfterTransactions(block *b.Block, key solana.PublicKey, got, want *accounts.Account) bool {
-	if key == a.IncineratorAddr || key == block.Leader {
-		return true
+func changedAfterTransactions(block *b.Block, key solana.PublicKey, got, want *accounts.Account) (why string) {
+	if key == a.IncineratorAddr {
+		return "the incinerator"
 	}
-	if collector, vote, err := transactionFeeCollector(block); err == nil && (key == collector || key == vote) {
-		return true
+	if key == block.Leader {
+		return "the block's leader"
+	}
+	if collector, vote, err := transactionFeeCollector(block); err == nil {
+		if key == collector {
+			return "the block's fee collector"
+		}
+		if key == vote {
+			return "the leader's vote account"
+		}
 	}
 	for _, acct := range []*accounts.Account{got, want} {
 		if acct != nil && acct.Owner == a.VoteProgramAddr {
-			return true
+			return "a vote account"
 		}
 	}
-	return false
+	return ""
 }
 
 // check compares the accounts the target left with the recorded state after
@@ -248,10 +256,10 @@ func (cone *blockCone) check(slotCtx *sealevel.SlotCtx, block *b.Block, recorded
 		if err != nil {
 			got = nil
 		}
-		if changedAfterTransactions(block, key, got, want) {
+		if why := changedAfterTransactions(block, key, got, want); why != "" {
 			cone.unchecked++
 			if !known || !sameAccountState(got, want) {
-				cone.uncheckedDiffer = append(cone.uncheckedDiffer, key)
+				cone.uncheckedDiffer = append(cone.uncheckedDiffer, fmt.Sprintf("%s (%s)", key, why))
 			}
 			continue
 		}

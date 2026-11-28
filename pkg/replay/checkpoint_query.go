@@ -141,8 +141,9 @@ type TransactionReplay struct {
 	// compared with the recorded state because the block changes them after
 	// its transactions (fees, vote rewards, the incinerator).
 	ConeUnchecked int
-	// ConeUncheckedDiffer lists the ones the block did change.
-	ConeUncheckedDiffer []solana.PublicKey
+	// ConeUncheckedDiffer lists the ones the block did change, each with
+	// why it was left out.
+	ConeUncheckedDiffer []string
 	// KeptFoldBytes estimates the memory the kept fold holds.
 	KeptFoldBytes uint64
 	// UsedHints reports whether stored hints sped the replay up; FellBack is

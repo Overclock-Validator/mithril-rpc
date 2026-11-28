@@ -416,7 +416,6 @@ func benchQueryEverySlotTransaction(ctx context.Context, querier *CheckpointQuer
 		return
 	}
 	var asked, fromHistory, failed, unchecked, withUnchecked, notMatched, differ, shown int
-	collector, vote, _ := transactionFeeCollector(block)
 	for i, tx := range block.Transactions {
 		if ctx.Err() != nil {
 			return
@@ -449,8 +448,8 @@ func benchQueryEverySlotTransaction(ctx context.Context, querier *CheckpointQuer
 			differ++
 			if shown < 20 {
 				shown++
-				mlog.Log.Infof("bench checkpoint query slot %d: transaction %d wrote %s, which the block changed after its transactions (block leader %s, fee collector %s, leader vote account %s)",
-					slot, i, key, block.Leader, collector, vote)
+				mlog.Log.Infof("bench checkpoint query slot %d: transaction %d wrote %s, which the block changed after its transactions",
+					slot, i, key)
 			}
 		}
 	}
