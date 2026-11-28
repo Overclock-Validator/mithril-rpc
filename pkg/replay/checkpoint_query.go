@@ -75,6 +75,17 @@ type CheckpointQuerier struct {
 	lastHistoryDisagreement atomic.Value
 }
 
+// HistorySetup is where the time before execution goes in a query answered
+// from account history.
+type HistorySetup struct {
+	// View is opening the durable store at its newest fold boundary; Records
+	// reading the bank records of the block and its parent; Block reading and
+	// decoding the block from its shreds; Queue rebuilding the blockhash
+	// queue and reading the clock and slot hashes; BankAccounts reading the
+	// sysvar and feature accounts; Bank building the bank from them.
+	View, Records, Block, Queue, BankAccounts, Bank time.Duration
+}
+
 // TransactionReplay is what a transaction did, as replayed.
 type TransactionReplay struct {
 	Slot      uint64
@@ -100,6 +111,11 @@ type TransactionReplay struct {
 	// FromHistory is set when the bank and the accounts came from account
 	// history, with no fold replayed (history_query.go).
 	FromHistory bool
+	// HistorySetup splits Setup for an answer from account history, and
+	// HistoryExecute is the part of Replay spent running the cone (the rest
+	// is the comparison with the recorded state).
+	HistorySetup   HistorySetup
+	HistoryExecute time.Duration
 	// FromCone is set when only the transaction's cone inside its block was
 	// executed and checked against the recorded state; ConeFellBack when
 	// that was tried, did not reproduce it, and the whole block answered.

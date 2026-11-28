@@ -187,6 +187,13 @@ func blockhashQueueAfter(chunk *history.ChunkBank, later []history.SlotBank) ([]
 // to answer instead.
 func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, signature solana.Signature) (*TransactionReplay, error) {
 	start := time.Now()
+	var parts HistorySetup
+	lap := func(into *time.Duration, since *time.Time) {
+		now := time.Now()
+		*into = now.Sub(*since)
+		*since = now
+	}
+	mark := start
 	store := q.DB.History()
 	if store == nil {
 		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
@@ -204,6 +211,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, err
 	}
 	source := &historyAccounts{store: store, view: view}
+	lap(&parts.View, &mark)
 
 	target, err := store.BankAt(slot)
 	if errors.Is(err, history.ErrNoBank) {
@@ -220,6 +228,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
 	}
 
+	lap(&parts.Records, &mark)
 	packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(slot)))
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
@@ -228,6 +237,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	if err != nil {
 		return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
 	}
+	lap(&parts.Block, &mark)
 	// History records only the folded block of a slot: never run another one
 	// on its bank.
 	if block.Blockhash != target.Blockhash {
@@ -245,6 +255,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	if err != nil {
 		return nil, err
 	}
+	lap(&parts.Queue, &mark)
 	tail := &checkpointTail{overlay: accounts.NewWorkingSet(), preloaded: map[solana.PublicKey]*accounts.Account{},
 		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
 			return source.at(ctx, parent.Slot, keys)
@@ -263,6 +274,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, err
 	}
 	tail.preload(bankKeys, bankAccounts)
+	lap(&parts.BankAccounts, &mark)
 	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, q.Workers)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
@@ -271,7 +283,8 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, fmt.Errorf("%w: rebuilt bank at slot %d has another blockhash", errHistoryCannotAnswer, parent.Slot)
 	}
 
-	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: parent.Slot, BlocksReplayed: 1, FromHistory: true}
+	lap(&parts.Bank, &mark)
+	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: parent.Slot, BlocksReplayed: 1, FromHistory: true, HistorySetup: parts}
 	result.Setup = time.Since(start)
 	replayStart := time.Now()
 	cone := &blockCone{target: signature}
@@ -286,6 +299,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		}
 		return nil, err
 	}
+	result.HistoryExecute = time.Since(replayStart)
 	// What the target wrote, against history as of its own block.
 	after, err := source.at(ctx, slot, cone.final)
 	if err != nil {

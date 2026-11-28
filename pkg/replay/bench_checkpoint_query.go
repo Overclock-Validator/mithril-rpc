@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -77,6 +78,7 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		var answers []answer
 		var failures, wrong, checked, fellBack, failedTargets int
 		var coneFellBack, coneCompared, coneDiffer, fromHistory int
+		var historyAnswers []*TransactionReplay
 		sysvarChecked := make(map[uint64]bool)
 		var sysvarBoundaries, sysvarDiffer int
 		defer func() {
@@ -97,6 +99,30 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			if reason, _ := querier.lastHistoryRefusal.Load().(string); reason != "" || fromHistory > 0 {
 				mlog.Log.Infof("bench checkpoint query history: %d answers from account history (no fold replayed); it declined %d queries, %d of them after trying and not matching the recorded state; last reason: %s",
 					fromHistory, querier.historyDeclined.Load(), querier.historyDisagreed.Load(), reason)
+			}
+			if len(historyAnswers) > 0 {
+				pick := func(value func(*TransactionReplay) time.Duration, p float64) float64 {
+					values := make([]float64, len(historyAnswers))
+					for i, a := range historyAnswers {
+						values[i] = float64(value(a)) / 1e6
+					}
+					sort.Float64s(values)
+					return values[min(len(values)-1, int(float64(len(values))*p))]
+				}
+				part := func(name string, value func(*TransactionReplay) time.Duration) string {
+					return fmt.Sprintf("%s %.2f/%.2f/%.2f", name, pick(value, 0.5), pick(value, 0.9), pick(value, 1))
+				}
+				mlog.Log.Infof("bench checkpoint query history timing, %d answers, ms median/p90/max: %s; %s; %s; %s; %s; %s; %s; %s; %s; %s", len(historyAnswers),
+					part("total", func(a *TransactionReplay) time.Duration { return a.Total - a.Queued }),
+					part("setup", func(a *TransactionReplay) time.Duration { return a.Setup }),
+					part("open store view", func(a *TransactionReplay) time.Duration { return a.HistorySetup.View }),
+					part("bank records", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Records }),
+					part("read and decode block", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Block }),
+					part("blockhash queue and sysvars", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Queue }),
+					part("bank accounts", func(a *TransactionReplay) time.Duration { return a.HistorySetup.BankAccounts }),
+					part("build bank", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Bank }),
+					part("execute cone", func(a *TransactionReplay) time.Duration { return a.HistoryExecute }),
+					part("compare with history", func(a *TransactionReplay) time.Duration { return a.Replay - a.HistoryExecute }))
 			}
 			if reason, _ := querier.lastHistoryDisagreement.Load().(string); reason != "" {
 				mlog.Log.Infof("bench checkpoint query history: last result that did not match: %s", reason)
@@ -266,6 +292,7 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				result.FromCone, result.ConeExecuted, result.ConeSkipped, result.BlockTransactions})
 			if result.FromHistory {
 				fromHistory++
+				historyAnswers = append(historyAnswers, result)
 			}
 			if result.ConeFellBack {
 				coneFellBack++
