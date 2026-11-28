@@ -2,10 +2,12 @@ package replay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 
+	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
 	"github.com/gagliardetto/solana-go"
 )
@@ -19,29 +21,28 @@ var ErrSignatureIndexIncomplete = errors.New("the signature index does not cover
 // no signature index.
 var ErrNoSignatureIndex = errors.New("this node keeps no signature index")
 
-// FindTransaction answers for a transaction known only by its signature. The
-// signature index of account history names candidate blocks by the first
-// eight bytes of the signature; each is confirmed against the block's own
-// full signature before anything is replayed, since another signature can
-// share those bytes. It returns nil, nil when no folded block the index
-// covers holds the transaction.
-func (q *CheckpointQuerier) FindTransaction(ctx context.Context, signature solana.Signature) (*TransactionReplay, error) {
+// locate finds the folded block that holds the transaction. The signature
+// index of account history names candidate blocks by the first eight bytes
+// of the signature; each is confirmed against the block's own full signature,
+// since another signature can share those bytes. A nil block with a nil error
+// means no folded block the index covers holds the transaction.
+func (q *CheckpointQuerier) locate(ctx context.Context, signature solana.Signature) (block *b.Block, position int, err error) {
 	if q == nil || q.DB == nil || q.ShredDir == "" {
-		return nil, ErrNoSignatureIndex
+		return nil, 0, ErrNoSignatureIndex
 	}
 	store := q.DB.History()
 	if store == nil {
-		return nil, ErrNoSignatureIndex
+		return nil, 0, ErrNoSignatureIndex
 	}
 	candidates, _, _, complete, err := store.TransactionsBySignature(signature[:])
 	if err != nil {
-		return nil, fmt.Errorf("signature index: %w", err)
+		return nil, 0, fmt.Errorf("signature index: %w", err)
 	}
 	var unread error
 	// Newest first: a block's shreds are likelier to still be here.
 	for i := len(candidates) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		at := candidates[i]
 		packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(at.Slot)))
@@ -61,14 +62,71 @@ func (q *CheckpointQuerier) FindTransaction(ctx context.Context, signature solan
 		if tx == nil || len(tx.Signatures) == 0 || tx.Signatures[0] != signature {
 			continue
 		}
-		return q.ReplayTransaction(ctx, at.Slot, signature)
+		return block, int(at.Position), nil
 	}
 	if unread != nil {
 		// A candidate could not be checked: not a "not found".
-		return nil, unread
+		return nil, 0, unread
 	}
 	if !complete {
-		return nil, ErrSignatureIndexIncomplete
+		return nil, 0, ErrSignatureIndexIncomplete
 	}
-	return nil, nil
+	return nil, 0, nil
+}
+
+// FindTransaction answers for a transaction known only by its signature, by
+// executing it again. It returns nil, nil when no folded block the index
+// covers holds the transaction.
+func (q *CheckpointQuerier) FindTransaction(ctx context.Context, signature solana.Signature) (*TransactionReplay, error) {
+	block, _, err := q.locate(ctx, signature)
+	if err != nil || block == nil {
+		return nil, err
+	}
+	return q.ReplayTransaction(ctx, block.Slot, signature)
+}
+
+// TransactionStatus is where a transaction landed and how it ended.
+type TransactionStatus struct {
+	Slot uint64
+	// Error is the transaction's error as JSON, nil when it succeeded.
+	Error json.RawMessage
+	// Replayed is set when the outcome was not in the stored hints of the
+	// block and the transaction was executed again to get it.
+	Replayed bool
+}
+
+// FindStatus answers where a transaction landed and whether it failed. The
+// outcome is read from the hints the node stored for the block when it has
+// them (nothing is executed); otherwise the transaction is replayed. It
+// returns nil, nil when no folded block the index covers holds it.
+func (q *CheckpointQuerier) FindStatus(ctx context.Context, signature solana.Signature) (*TransactionStatus, error) {
+	block, position, err := q.locate(ctx, signature)
+	if err != nil || block == nil {
+		return nil, err
+	}
+	if store := q.DB.History(); store != nil && storedHints.store.Load() != store {
+		UseStoredReplayHints(store)
+	}
+	if encoded := storedHints.encodedFor(block.Slot); encoded != nil {
+		// The hints name their block: another block at the slot has none.
+		blockhash, records, err := DecodeReplayHints(encoded)
+		if err == nil && blockhash == block.Blockhash && len(records) == len(block.Transactions) && records[position].Present {
+			record := records[position]
+			if !record.Failed {
+				return &TransactionStatus{Slot: block.Slot}, nil
+			}
+			if record.Error != nil {
+				encodedErr, err := json.Marshal(record.Error)
+				if err != nil {
+					return nil, err
+				}
+				return &TransactionStatus{Slot: block.Slot, Error: encodedErr}, nil
+			}
+		}
+	}
+	result, err := q.ReplayTransaction(ctx, block.Slot, signature)
+	if err != nil {
+		return nil, err
+	}
+	return &TransactionStatus{Slot: result.Slot, Error: result.Error, Replayed: true}, nil
 }

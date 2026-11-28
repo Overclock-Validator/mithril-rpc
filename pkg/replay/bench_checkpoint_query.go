@@ -84,6 +84,8 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		bySignature := os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_BYSIG") == "1"
 		var sigAsked, sigWrongSlot, sigNoRecord, sigNoTime, sigMadeUpFound int
 		var sigLastNoRecord string
+		var statusFailed, statusDiffer, statusReplayed int
+		var statusTimes []float64
 		sysvarChecked := make(map[uint64]bool)
 		var sysvarBoundaries, sysvarDiffer int
 		defer func() {
@@ -138,6 +140,17 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 			if bySignature {
 				mlog.Log.Infof("bench checkpoint query by signature: %d found through the signature index, %d at another slot than the block they were picked from, %d without a getTransaction record (last reason: %s), %d without a block time; %d made-up signatures sharing the first 8 bytes were wrongly found",
 					sigAsked, sigWrongSlot, sigNoRecord, sigLastNoRecord, sigNoTime, sigMadeUpFound)
+			}
+			if bySignature {
+				sort.Float64s(statusTimes)
+				at := func(p float64) float64 {
+					if len(statusTimes) == 0 {
+						return 0
+					}
+					return statusTimes[min(len(statusTimes)-1, int(float64(len(statusTimes))*p))]
+				}
+				mlog.Log.Infof("bench checkpoint query status: %d outcomes read from stored hints with nothing executed (ms median %.2f p90 %.2f max %.2f), %d needed a replay, %d failed, %d differ from the replayed answer",
+					len(statusTimes), at(0.5), at(0.9), at(1), statusReplayed, statusFailed, statusDiffer)
 			}
 			if reason, _ := querier.lastHistoryDisagreement.Load().(string); reason != "" {
 				mlog.Log.Infof("bench checkpoint query history: last result that did not match: %s", reason)
@@ -320,6 +333,25 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 					if result.BlockTime == nil {
 						sigNoTime++
 					}
+					// The outcome alone, as getSignatureStatuses asks: it
+					// must agree with the replayed answer.
+					statusStart := time.Now()
+					status, statusErr := querier.FindStatus(ctx, target.Signatures[0])
+					switch {
+					case statusErr != nil || status == nil:
+						statusFailed++
+					case status.Slot != result.Slot || (status.Error == nil) != (result.Error == nil) || (status.Error != nil && !jsonEqual(status.Error, result.Error)):
+						statusDiffer++
+						if statusDiffer <= 5 {
+							mlog.Log.Infof("bench checkpoint query status: slot %d %s: stored outcome %s, replayed outcome %s", slot, target.Signatures[0], string(status.Error), string(result.Error))
+						}
+					default:
+						if status.Replayed {
+							statusReplayed++
+						} else {
+							statusTimes = append(statusTimes, float64(time.Since(statusStart))/1e6)
+						}
+					}
 					// A made-up signature sharing the first eight bytes
 					// must not be found.
 					madeUp := target.Signatures[0]
@@ -493,4 +525,13 @@ func benchQueryEverySlotTransaction(ctx context.Context, querier *CheckpointQuer
 	}
 	mlog.Log.Infof("bench checkpoint query slot %d: asked for all %d transactions: %d answered from account history, %d failures, %d tried by history and not matched; %d answers left %d accounts out of the comparison (ones the block may change after its transactions), %d of which it did change",
 		slot, asked, fromHistory, failed, notMatched, withUnchecked, unchecked, differ)
+}
+
+// jsonEqual reports whether two JSON values are the same once decoded.
+func jsonEqual(a, b json.RawMessage) bool {
+	var left, right any
+	if json.Unmarshal(a, &left) != nil || json.Unmarshal(b, &right) != nil {
+		return false
+	}
+	return reflect.DeepEqual(left, right)
 }

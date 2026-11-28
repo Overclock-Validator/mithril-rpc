@@ -52,7 +52,7 @@ func (server *RpcServer) GetSignatureStatuses(ctx context.Context, p jsonrpc.Raw
 	if err != nil {
 		return GetSignatureStatusesResp{}, err
 	}
-	if history && server.transactionHistory == nil {
+	if history && server.transactionHistory == nil && server.transactionReplayer == nil {
 		return GetSignatureStatusesResp{}, &transactionHistoryNotAvailableError{}
 	}
 	if err := acquireQueryResponse(ctx); err != nil {
@@ -245,7 +245,11 @@ func (server *RpcServer) readSignatureStatusesOnce(ctx context.Context, signatur
 	for _, result := range view.Results {
 		missing = missing || !result.Found
 	}
-	if history && missing {
+	if history && missing && server.transactionHistory == nil {
+		if err := server.fillIndexedStatuses(ctx, signatures, &view, stamp); err != nil {
+			return txstatus.ResultView{}, err
+		}
+	} else if history && missing {
 		if err := server.fillHistoricalStatuses(ctx, signatures, &view, stamp, budget); err != nil {
 			return txstatus.ResultView{}, err
 		}
@@ -363,6 +367,35 @@ func (server *RpcServer) fillHistoricalStatuses(ctx context.Context, signatures 
 			result.Error = metadata.Error
 		}
 		view.Results[i] = result
+	}
+	return nil
+}
+
+// fillIndexedStatuses resolves the signatures the result cache does not hold
+// through account history's signature index, for a node without stored
+// transaction history. A signature the index cannot rule out fails the whole
+// call: a null there would claim the transaction does not exist.
+func (server *RpcServer) fillIndexedStatuses(ctx context.Context, signatures []solana.Signature, view *txstatus.ResultView, stamp historyReadStamp) error {
+	for i, signature := range signatures {
+		if view.Results[i].Found {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		status, err := server.transactionReplayer.FindStatus(ctx, signature)
+		if err != nil {
+			return fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, err)
+		}
+		if status == nil {
+			continue
+		}
+		// Folded blocks are rooted and durable; one past this view's root
+		// belongs to a later view.
+		if status.Slot > stamp.bank.Slot || status.Slot > stamp.durable {
+			return errHistoryViewChanged
+		}
+		view.Results[i] = txstatus.CachedResult{Slot: status.Slot, Found: true, Finalized: true, Error: status.Error}
 	}
 	return nil
 }

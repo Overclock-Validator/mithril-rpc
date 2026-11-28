@@ -65,6 +65,8 @@ func (server *RpcServer) GetTransaction(ctx context.Context, p jsonrpc.RawParams
 // a nil error means no folded block holds the transaction.
 type TransactionReplayer interface {
 	FindTransaction(ctx context.Context, signature solana.Signature) (*replay.TransactionReplay, error)
+	// FindStatus is the same lookup for the outcome alone.
+	FindStatus(ctx context.Context, signature solana.Signature) (*replay.TransactionStatus, error)
 }
 
 // InitTransactionReplayer makes getTransaction answer by replay when the node
