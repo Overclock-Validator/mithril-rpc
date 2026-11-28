@@ -10,7 +10,9 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/global"
 	"github.com/Overclock-Validator/mithril/pkg/history"
+	"github.com/Overclock-Validator/mithril/pkg/rewardcerts"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
@@ -281,6 +283,29 @@ func (q *CheckpointQuerier) blockFromFold(ctx context.Context, slot uint64, hint
 	return result, nil
 }
 
+// maxVotePrefetch bounds the vote accounts read ahead of a block.
+const maxVotePrefetch = 8192
+
+// stakedVoteAccounts lists the vote accounts with stake in the epoch whose
+// votes the block at slot rewards, or nil when that is unknown or too many.
+func stakedVoteAccounts(schedule *sealevel.SysvarEpochSchedule, slot uint64) []solana.PublicKey {
+	rewardSlot, ok := rewardcerts.RewardSlotForLeader(slot)
+	if !ok || schedule == nil {
+		return nil
+	}
+	stakes := global.EpochStakes(schedule.GetEpoch(rewardSlot))
+	if len(stakes) > maxVotePrefetch {
+		return nil
+	}
+	keys := make([]solana.PublicKey, 0, len(stakes))
+	for key, stake := range stakes {
+		if stake > 0 {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 // blockWorkers is the parallelism of a whole-block query.
 func (q *CheckpointQuerier) blockWorkers() int {
 	if q.BlockWorkers > 0 {
@@ -339,7 +364,14 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	// The rebuilt bank has no running account hash, so the bank hash this
 	// run computes is not the block's: it is not compared with the footer.
 	from.block.PrivateNoBankhash = true
-	from.replay.tail.prefetchMints = !q.NoMintPrefetch
+	// Each block credits vote rewards to the validators that voted, reading
+	// their vote accounts one at a time. The staked vote accounts of the
+	// epoch are a superset: read them in one batch first.
+	if !q.NoVotePrefetch {
+		if err := from.replay.tail.read(ctx, stakedVoteAccounts(from.replay.epochSchedule, slot)); err != nil {
+			return nil, err
+		}
+	}
 	slotCtx, err := from.replay.next(from.block, capture, nil)
 	if err != nil {
 		return nil, err

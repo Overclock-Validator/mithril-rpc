@@ -60,7 +60,7 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 	if n, err := strconv.Atoi(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_BLOCK_WORKERS")); err == nil && n > 0 {
 		querier.BlockWorkers = n
 	}
-	querier.NoMintPrefetch = os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_NO_MINT_PREFETCH") == "1"
+	querier.NoVotePrefetch = os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_NO_VOTE_PREFETCH") == "1"
 	// MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP=<n> keeps the n most recently
 	// queried folds replayed in memory.
 	querier.KeepFolds, _ = strconv.Atoi(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP"))
