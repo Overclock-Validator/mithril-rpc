@@ -770,7 +770,7 @@ func (exec *blockExecution) finalizeTail() (*sealevel.SlotCtx, error) {
 	setReplayStage("bankhash")
 	slotCtx.FinalBankhash = bankhash.CalculateBankHash(slotCtx, writableAccts, modifiedAccts, block.ParentBankhash, slotCtx.NumSignatures, block.Blockhash)
 	metrics.GlobalBlockReplay.BankHash.AddTimingSince(start)
-	if alpenglowClock {
+	if alpenglowClock && !(block.PrivateReplay && block.PrivateNoBankhash) {
 		footerVerificationStart := time.Now()
 		footerVerificationErr := verifyAlpenglowBlockFooter(slotCtx, block, alpenglowClock)
 		metrics.GlobalBlockReplay.AlpenglowFooterVerification.AddTimingSince(footerVerificationStart)

@@ -110,6 +110,11 @@ type Block struct {
 	// nothing process-wide: no sysvar cache, parameter arena, worker arena,
 	// transaction count, vote cache, work-ahead state or metric is touched.
 	PrivateReplay bool
+	// PrivateNoBankhash, for a private replay, says the bank it runs on has
+	// no running account hash (it was rebuilt from account history), so the
+	// bank hash it computes is not the block's and is not compared with the
+	// footer. The caller checks the run another way.
+	PrivateNoBankhash bool
 	// ReplayHints, for a private replay, are this node's stored hints for
 	// the block (package replay); nil replays it as declared.
 	ReplayHints any

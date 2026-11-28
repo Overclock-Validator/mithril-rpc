@@ -288,7 +288,7 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	capture := &blockMetadataCapture{}
 	// The rebuilt bank has no running account hash, so the bank hash this
 	// run computes is not the block's: it is not compared with the footer.
-	from.block.HasExpectedBankhash = false
+	from.block.PrivateNoBankhash = true
 	slotCtx, err := from.replay.next(from.block, capture, nil)
 	if err != nil {
 		return nil, err
