@@ -177,7 +177,7 @@ func TestConeCheckLeavesOutAccountsTheBlockChangesAfterItsTransactions(t *testin
 	cone := &blockCone{final: []solana.PublicKey{leader, voter, a.IncineratorAddr, other}}
 	require.NoError(t, cone.check(slotCtx, &b.Block{Slot: 12, Leader: leader}, kept.recordedAt(12)))
 	require.Equal(t, 3, cone.unchecked)
-	require.Equal(t, []string{leader.String() + " (the block's leader)", voter.String() + " (a vote account)", a.IncineratorAddr.String() + " (the incinerator)"}, cone.uncheckedDiffer)
+	require.Equal(t, []string{leader.String() + " (the block's leader)", voter.String() + " (a vote account)", solana.PublicKey(a.IncineratorAddr).String() + " (the incinerator)"}, cone.uncheckedDiffer)
 	// With another leader the fee account is compared like any other.
 	require.ErrorIs(t, cone.check(slotCtx, &b.Block{Slot: 12, Leader: solana.PublicKey{9}}, kept.recordedAt(12)), errConeDisagrees)
 }
