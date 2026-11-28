@@ -49,3 +49,13 @@ func TestLogMessageRespectsSkipStableLogs(t *testing.T) {
 	execCtx.logMessage("dropped")
 	require.Len(t, recorder.Logs, 1)
 }
+
+func TestSystemAddressDebugMatchesAgave(t *testing.T) {
+	address := solana.MustPublicKeyFromBase58("E6i11Nk3NH5kKHkNd8KjZADFePt2yRC9H2AB1oggwAsb")
+	// The line a mainnet transaction logged, as a provider returned it.
+	require.Equal(t, "Allocate: account Address { address: E6i11Nk3NH5kKHkNd8KjZADFePt2yRC9H2AB1oggwAsb, base: None } already in use",
+		"Allocate: account "+systemAddressDebug(address, nil)+" already in use")
+	base := solana.MustPublicKeyFromBase58("G7VpvmkFEbssNFGPJmCWwtEGvhDUCG1FtqEn4jqYUFV2")
+	require.Equal(t, "Address { address: E6i11Nk3NH5kKHkNd8KjZADFePt2yRC9H2AB1oggwAsb, base: Some(G7VpvmkFEbssNFGPJmCWwtEGvhDUCG1FtqEn4jqYUFV2) }",
+		systemAddressDebug(address, []solana.PublicKey{base}))
+}
