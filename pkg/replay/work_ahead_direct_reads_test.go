@@ -55,6 +55,7 @@ var directStateReads = map[string]string{
 	"sealevel/bpf_loader.go BpfLoaderProgramExecute getProgramAccountSource":                         "1 parent",
 	"sealevel/bpf_loader.go UpgradeableLoaderClose AccountsDb.RemoveProgramFromCache":                "1 publish",
 	"sealevel/bpf_loader.go addProgramToCache AccountsDb.AddProgramToCache":                          "1 publish",
+	"sealevel/bpf_loader.go addProgramToCache AccountsDb.ProgramCached":                              "1 publish",
 	"sealevel/bpf_loader.go executeProgramFromSource AccountsDb.MaybeGetProgramFromCache":            "1 cache",
 	"sealevel/execution_ctx.go GetAccountDataLenFromAccountsDb GetAccountFromAccountsDb":             "1 parent",
 	"sealevel/execution_ctx.go GetAccountFromAccountsDb AccountsDb.GetAccount":                       "1 parent",

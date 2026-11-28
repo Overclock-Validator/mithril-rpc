@@ -1586,6 +1586,13 @@ func addProgramToCache(execCtx *ExecutionCtx, programAddr solana.PublicKey, entr
 	if execCtx.Speculative || execCtx.SlotCtx == nil || execCtx.SlotCtx.AccountsDb == nil {
 		return
 	}
+	// A private replay runs on an earlier bank, where a program may be an
+	// older version than the node's own replay is using. It may fill an
+	// empty slot of the shared cache, but never replaces an entry: that
+	// would make the node's replay compile its version again.
+	if execCtx.SlotCtx.PrivateReplay && execCtx.SlotCtx.AccountsDb.ProgramCached(programAddr) {
+		return
+	}
 	execCtx.SlotCtx.AccountsDb.AddProgramToCache(programAddr, entry)
 	execCtx.SlotCtx.RecordProgramCacheAdd(programAddr)
 }

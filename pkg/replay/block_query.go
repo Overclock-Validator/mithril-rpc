@@ -90,6 +90,17 @@ func (q *CheckpointQuerier) ready() error {
 // and ErrSlotNotCheckpointed when no fold this node keeps covers it.
 func (q *CheckpointQuerier) folded(slot uint64) error {
 	boundary, err := q.boundaryBefore(slot)
+	if errors.Is(err, ErrSlotNotCheckpointed) {
+		// The first fold after a start has no checkpoint before it, but
+		// account history may still cover the slot.
+		if store := q.DB.History(); store != nil {
+			if _, bankErr := store.BankAt(slot); bankErr == nil {
+				return nil
+			} else if from, through, ok := store.Range(); ok && errors.Is(bankErr, history.ErrNoBank) && slot >= from && slot <= through {
+				return ErrNoBlockAtSlot
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
