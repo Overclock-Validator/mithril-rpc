@@ -51,6 +51,14 @@ type checkpointTail struct {
 	// readNanos, readKeys and readCalls count the boundary reads that went
 	// to the store or to account history (time summed over callers).
 	readNanos, readKeys, readCalls atomic.Int64
+	// singleNanos and singleCalls are the part of those made one key at a
+	// time.
+	singleNanos, singleCalls atomic.Int64
+	// prefetchMints makes a block-sized batch read also read the mints of
+	// the token accounts it returned, in one more batch. Recording a
+	// transaction's token balances needs each mint, and most are not among
+	// the block's own accounts, so they are otherwise read one by one.
+	prefetchMints bool
 
 	// versions, when kept, lists every version each account got during the
 	// replay, oldest first, so the state after any replayed slot can be read
@@ -134,6 +142,10 @@ func (t *checkpointTail) boundary(ctx context.Context, keys []solana.PublicKey, 
 	t.readNanos.Add(int64(time.Since(readStart)))
 	t.readKeys.Add(int64(len(lookups)))
 	t.readCalls.Add(1)
+	if len(lookups) == 1 {
+		t.singleNanos.Add(int64(time.Since(readStart)))
+		t.singleCalls.Add(1)
+	}
 	if err != nil {
 		return err
 	}
@@ -243,12 +255,50 @@ func (t *checkpointTail) GetAccountsBatchShared(ctx context.Context, _ uint64, p
 	if err := t.boundary(ctx, pks, out, missing); err != nil {
 		return nil, err
 	}
+	if t.prefetchMints && len(pks) >= mintPrefetchBatch {
+		if err := t.readMintsOf(ctx, pks, out); err != nil {
+			return nil, err
+		}
+	}
 	for _, i := range missing {
 		if out[i] == nil || out[i].Lamports == 0 {
 			out[i] = &accounts.Account{Key: pks[i], Owner: addresses.SystemProgramAddr, RentEpoch: math.MaxUint64}
 		}
 	}
 	return out, nil
+}
+
+// mintPrefetchBatch is the smallest batch read taken for a block's own.
+const mintPrefetchBatch = 64
+
+// readMintsOf reads, in one batch, the mints of the token accounts among
+// loaded that are not themselves among keys, into the tail's read cache.
+func (t *checkpointTail) readMintsOf(ctx context.Context, keys []solana.PublicKey, loaded []*accounts.Account) error {
+	have := make(map[solana.PublicKey]struct{}, len(keys))
+	for _, key := range keys {
+		have[key] = struct{}{}
+	}
+	var mints []solana.PublicKey
+	for _, acct := range loaded {
+		if !sealevel.IsInitializedTokenAccount(acct) {
+			continue
+		}
+		mint := solana.PublicKeyFromBytes(acct.Data[:32])
+		if _, ok := have[mint]; ok {
+			continue
+		}
+		have[mint] = struct{}{}
+		mints = append(mints, mint)
+	}
+	if len(mints) == 0 {
+		return nil
+	}
+	out := make([]*accounts.Account, len(mints))
+	missing := make([]int, len(mints))
+	for i := range missing {
+		missing[i] = i
+	}
+	return t.boundary(ctx, mints, out, missing)
 }
 
 func (t *checkpointTail) Add(slot uint64, delta []*accounts.Account, _ []byte) {

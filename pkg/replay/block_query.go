@@ -65,6 +65,10 @@ type BlockReplay struct {
 	// AccountsRead accounts. History path only.
 	AccountReads            time.Duration
 	AccountsRead, ReadCalls int
+	// SingleReads is the part of AccountReads made one account at a time,
+	// in SingleCalls calls.
+	SingleReads time.Duration
+	SingleCalls int
 }
 
 var errBlockDisagrees = errors.New("a block replayed from account history did not match the recorded state")
@@ -335,6 +339,7 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	// The rebuilt bank has no running account hash, so the bank hash this
 	// run computes is not the block's: it is not compared with the footer.
 	from.block.PrivateNoBankhash = true
+	from.replay.tail.prefetchMints = !q.NoMintPrefetch
 	slotCtx, err := from.replay.next(from.block, capture, nil)
 	if err != nil {
 		return nil, err
@@ -348,6 +353,7 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	result.Replay = time.Since(replayStart)
 	tail := from.replay.tail
 	result.AccountReads, result.AccountsRead, result.ReadCalls = time.Duration(tail.readNanos.Load()), int(tail.readKeys.Load()), int(tail.readCalls.Load())
+	result.SingleReads, result.SingleCalls = time.Duration(tail.singleNanos.Load()), int(tail.singleCalls.Load())
 
 	checkStart := time.Now()
 	// Every account the run wrote, against account history as of the block.

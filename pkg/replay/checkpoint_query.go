@@ -56,6 +56,9 @@ type CheckpointQuerier struct {
 	// its execution and its comparison with account history. Zero means
 	// Workers.
 	BlockWorkers int
+	// NoMintPrefetch makes a whole-block query read token mints one by one
+	// as it records balances (measurement).
+	NoMintPrefetch bool
 	// NoHints replays every block as declared (measurement and fallback).
 	NoHints bool
 	// KeepFolds, when above zero, keeps that many most recently queried

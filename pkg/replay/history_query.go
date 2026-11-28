@@ -284,7 +284,7 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 	}
 	tail := &checkpointTail{overlay: accounts.NewWorkingSet(), preloaded: map[solana.PublicKey]*accounts.Account{},
 		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
-			return source.at(ctx, parent.Slot, keys)
+			return accountsAtInParts(ctx, source, parent.Slot, keys, workers)
 		}}
 	// The bank is built from every sysvar and feature account as of the
 	// parent: read them in one batch, not one by one.

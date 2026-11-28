@@ -60,6 +60,7 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 	if n, err := strconv.Atoi(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_BLOCK_WORKERS")); err == nil && n > 0 {
 		querier.BlockWorkers = n
 	}
+	querier.NoMintPrefetch = os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_NO_MINT_PREFETCH") == "1"
 	// MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP=<n> keeps the n most recently
 	// queried folds replayed in memory.
 	querier.KeepFolds, _ = strconv.Atoi(os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_KEEP"))
@@ -564,6 +565,7 @@ type benchBlockQueries struct {
 	transactions, accounts, outcomes              []float64
 	total, setup, replay, check, header, fromFold []float64
 	reads, readKeys, readCalls                    []float64
+	singles, singleCalls                          []float64
 	lastFailure, lastRefusal                      string
 	workers                                       int
 }
@@ -621,6 +623,7 @@ func (q *benchBlockQueries) ask(ctx context.Context, querier *CheckpointQuerier,
 	q.replay, q.check = append(q.replay, ms(block.Replay)), append(q.check, ms(block.Check))
 	q.transactions = append(q.transactions, float64(len(block.Records)))
 	q.reads, q.readKeys, q.readCalls = append(q.reads, ms(block.AccountReads)), append(q.readKeys, float64(block.AccountsRead)), append(q.readCalls, float64(block.ReadCalls))
+	q.singles, q.singleCalls = append(q.singles, ms(block.SingleReads)), append(q.singleCalls, float64(block.SingleCalls))
 	q.accounts, q.outcomes = append(q.accounts, float64(block.AccountsChecked)), append(q.outcomes, float64(block.OutcomesChecked))
 	if target.FromHistory && q.foldCompared < 12 {
 		// The same block from the fold boundary, if it is early in its fold.
@@ -673,8 +676,8 @@ func (q *benchBlockQueries) report() {
 	}
 	mlog.Log.Infof("bench checkpoint query block: %d blocks asked, %d failed, %d from account history (no fold replayed), %d without block time, %d without rewards; target transaction record: %d compared with its own query, %d differ; header without executing: %d compared with the executed block, %d differ, %d had to execute; history block against the same block from its fold boundary: %d compared, %d differ",
 		q.asked, q.failed, q.fromHistory, q.noTime, q.noRewards, q.targetCompared, q.targetDiffer, q.headerCompared, q.headerDiffer, q.headerExecuted, q.foldCompared, q.foldDiffer)
-	mlog.Log.Infof("bench checkpoint query block timing from account history, %d blocks, %d workers, median/p90/max: total ms %s; setup ms %s; execute ms %s; compare ms %s; account reads during execute, ms summed over workers %s, accounts %s, calls %s; transactions %s; accounts compared %s; outcomes compared %s; header only ms %s; blocks answered from a fold, ms %s",
-		len(q.total), q.workers, spread(q.total), spread(q.setup), spread(q.replay), spread(q.check), spread(q.reads), spread(q.readKeys), spread(q.readCalls), spread(q.transactions), spread(q.accounts), spread(q.outcomes), spread(q.header), spread(q.fromFold))
+	mlog.Log.Infof("bench checkpoint query block timing from account history, %d blocks, %d workers, median/p90/max: total ms %s; setup ms %s; execute ms %s; compare ms %s; account reads during execute, ms summed over workers %s, accounts %s, calls %s, of which one account at a time ms %s in calls %s; transactions %s; accounts compared %s; outcomes compared %s; header only ms %s; blocks answered from a fold, ms %s",
+		len(q.total), q.workers, spread(q.total), spread(q.setup), spread(q.replay), spread(q.check), spread(q.reads), spread(q.readKeys), spread(q.readCalls), spread(q.singles), spread(q.singleCalls), spread(q.transactions), spread(q.accounts), spread(q.outcomes), spread(q.header), spread(q.fromFold))
 	if q.lastFailure != "" || q.lastRefusal != "" {
 		mlog.Log.Infof("bench checkpoint query block: last failure: %s; last reason account history declined: %s", q.lastFailure, q.lastRefusal)
 	}
