@@ -112,14 +112,15 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				part := func(name string, value func(*TransactionReplay) time.Duration) string {
 					return fmt.Sprintf("%s %.2f/%.2f/%.2f", name, pick(value, 0.5), pick(value, 0.9), pick(value, 1))
 				}
-				mlog.Log.Infof("bench checkpoint query history timing, %d answers, ms median/p90/max: %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s", len(historyAnswers),
+				mlog.Log.Infof("bench checkpoint query history timing, %d answers, ms median/p90/max: %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s; %s", len(historyAnswers),
 					part("total", func(a *TransactionReplay) time.Duration { return a.Total - a.Queued }),
 					part("setup", func(a *TransactionReplay) time.Duration { return a.Setup }),
 					part("open store view", func(a *TransactionReplay) time.Duration { return a.HistorySetup.View }),
 					part("bank records", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Records }),
 					part("read and decode block", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Block }),
-					part("blockhash queue and sysvars", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Queue }),
-					part("bank accounts", func(a *TransactionReplay) time.Duration { return a.HistorySetup.BankAccounts }),
+					part("blockhash queue", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Queue }),
+					part("sysvar accounts", func(a *TransactionReplay) time.Duration { return a.HistorySetup.BankAccounts }),
+					part("feature accounts", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Features }),
 					part("build bank", func(a *TransactionReplay) time.Duration { return a.HistorySetup.Bank }),
 					part("execute cone", func(a *TransactionReplay) time.Duration { return a.HistoryExecute }),
 					part("of which load accounts", func(a *TransactionReplay) time.Duration { return a.ConeLoad }),

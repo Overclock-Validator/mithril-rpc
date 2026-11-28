@@ -89,7 +89,7 @@ type HistorySetup struct {
 	// decoding the block from its shreds; Queue rebuilding the blockhash
 	// queue and reading the clock and slot hashes; BankAccounts reading the
 	// sysvar and feature accounts; Bank building the bank from them.
-	View, Records, Block, Queue, BankAccounts, Bank time.Duration
+	View, Records, Block, Queue, BankAccounts, Features, Bank time.Duration
 }
 
 // TransactionReplay is what a transaction did, as replayed.

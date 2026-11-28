@@ -101,7 +101,7 @@ func (h *historyAccounts) at(ctx context.Context, slot uint64, keys []solana.Pub
 // historyResumeRecord rebuilds the record a replay starts from at the folded
 // block parent, from history's bank records and the sysvar accounts as of
 // that block.
-func historyResumeRecord(ctx context.Context, h *historyAccounts, parent history.SlotBank, epoch uint64) (*state.ResumeContext, error) {
+func historyResumeRecord(h *historyAccounts, parent history.SlotBank, epoch uint64, clock, slotHashesAccount *accounts.Account) (*state.ResumeContext, error) {
 	chunk, err := h.store.ChunkBankAtOrBefore(parent.Slot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: no chunk bank record at or before slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
@@ -129,15 +129,11 @@ func historyResumeRecord(ctx context.Context, h *historyAccounts, parent history
 		return nil, fmt.Errorf("%w: no recent blockhashes at slot %d", errHistoryCannotAnswer, parent.Slot)
 	}
 
-	sysvars, err := h.at(ctx, parent.Slot, []solana.PublicKey{sealevel.SysvarClockAddr, sealevel.SysvarSlotHashesAddr})
-	if err != nil {
-		return nil, err
-	}
-	if sysvars[0] == nil || sysvars[1] == nil {
+	if clock == nil || slotHashesAccount == nil {
 		return nil, fmt.Errorf("%w: clock or slot hashes sysvar absent at slot %d", errHistoryCannotAnswer, parent.Slot)
 	}
 	var slotHashes sealevel.SysvarSlotHashes
-	if err := slotHashes.UnmarshalWithDecoder(bin.NewBinDecoder(sysvars[1].Data)); err != nil {
+	if err := slotHashes.UnmarshalWithDecoder(bin.NewBinDecoder(slotHashesAccount.Data)); err != nil {
 		return nil, fmt.Errorf("decode slot hashes at slot %d: %w", parent.Slot, err)
 	}
 
@@ -154,7 +150,7 @@ func historyResumeRecord(ctx context.Context, h *historyAccounts, parent history
 		NumSignatures:        parent.NumSignatures,
 		EvictedBlockhash:     base58.Encode(evicted[:]),
 		Blockhash:            base58.Encode(parent.Blockhash[:]),
-		Clock:                base64.StdEncoding.EncodeToString(sysvars[0].Data),
+		Clock:                base64.StdEncoding.EncodeToString(clock.Data),
 	}
 	for _, entry := range queue {
 		record.RecentBlockhashes = append(record.RecentBlockhashes, state.BlockhashEntry{Blockhash: base58.Encode(entry.Blockhash[:]), LamportsPerSignature: entry.LamportsPerSignature})
@@ -276,11 +272,6 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	if schedule.GetEpoch(parent.Slot) != schedule.GetEpoch(slot) {
 		return nil, ErrCheckpointReplayCrossesEpoch
 	}
-	record, err := historyResumeRecord(ctx, source, parent, schedule.GetEpoch(parent.Slot))
-	if err != nil {
-		return nil, err
-	}
-	lap(&parts.Queue, &mark)
 	tail := &checkpointTail{overlay: accounts.NewWorkingSet(), preloaded: map[solana.PublicKey]*accounts.Account{},
 		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
 			return source.at(ctx, parent.Slot, keys)
@@ -296,6 +287,23 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, err
 	}
 	tail.preload(bankKeys, bankAccounts)
+	lap(&parts.BankAccounts, &mark)
+	// The record needs the clock and the slot hashes: taken from the batch
+	// just read, not read again.
+	var clockAccount, slotHashesAccount *accounts.Account
+	for i, key := range bankKeys {
+		switch key {
+		case sealevel.SysvarClockAddr:
+			clockAccount = bankAccounts[i]
+		case sealevel.SysvarSlotHashesAddr:
+			slotHashesAccount = bankAccounts[i]
+		}
+	}
+	record, err := historyResumeRecord(source, parent, schedule.GetEpoch(parent.Slot), clockAccount, slotHashesAccount)
+	if err != nil {
+		return nil, err
+	}
+	lap(&parts.Queue, &mark)
 	// Feature accounts are read once per epoch: a feature is activated only
 	// at an epoch boundary, so which ones are active is the same for every
 	// slot of an epoch. (An account for a feature still pending may appear
@@ -305,7 +313,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, err
 	}
 	tail.preload(featureKeys, featureAccounts)
-	lap(&parts.BankAccounts, &mark)
+	lap(&parts.Features, &mark)
 	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, q.Workers)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
