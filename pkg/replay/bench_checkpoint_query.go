@@ -633,7 +633,7 @@ func (q *benchBlockQueries) ask(ctx context.Context, querier *CheckpointQuerier,
 				depth++
 			}
 		}
-		if depth > 16 {
+		if depth > 32 {
 			return
 		}
 		other := &CheckpointQuerier{DB: querier.DB, Persisted: querier.Persisted, ShredDir: querier.ShredDir, Workers: querier.Workers, NoHistory: true}

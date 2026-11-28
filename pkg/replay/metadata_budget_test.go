@@ -360,3 +360,24 @@ func TestMetadataBudgetProcessBlockStartsFresh(t *testing.T) {
 	requireSameLifecycleOutcome(t, want, got)
 	require.Equal(t, want.delta, got.delta)
 }
+
+// A named or custom instruction error is kept by its name or code, so the
+// length of the text wrapped around it does not refuse the capture.
+func TestMetadataKeepsNamedErrorWithLongText(t *testing.T) {
+	ctx, cleanup := newCommitTestSlotCtx()
+	defer cleanup()
+	tx := signLifecycleInstructions(t, system.NewTransferInstruction(1, txfixture.PayerPubkey(), txfixture.DestPubkey()).Build())
+	long := strings.Repeat("x", 4*metadataErrorTextLimit)
+	for want, cause := range map[string]error{
+		`{"InstructionError":[0,"InvalidAccountData"]}`: fmt.Errorf("%s: %w", long, sealevel.InstrErrInvalidAccountData),
+	} {
+		metadata, err := prepareTransactionMetadata(ctx, tx, nil)
+		require.NoError(t, err)
+		output := LoadAndExecuteTransactionOutput{ProcessingResult: TransactionProcessingResult{TransactionError: &TransactionError{
+			ErrorType: TransactionErrorInstructionError, InstructionError: cause,
+		}}}
+		require.True(t, len(cause.Error()) > metadataErrorTextLimit)
+		require.NoError(t, metadata.finish(ctx, tx, output, 0, nil))
+		require.JSONEq(t, want, string(metadata.Error))
+	}
+}

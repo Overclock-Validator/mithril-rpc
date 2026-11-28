@@ -86,7 +86,10 @@ func (metadata *transactionMetadata) finish(slotCtx *sealevel.SlotCtx, tx *solan
 	if err := metadata.reserveExecution(budget, output.ExecCtx); err != nil {
 		return err
 	}
-	if result := output.ProcessingResult.TransactionError; result != nil && result.ErrorType == TransactionErrorInstructionError && result.InstructionError != nil && len(result.InstructionError.Error()) > metadataErrorTextLimit {
+	// An instruction error is kept by its name or code, however long the
+	// text of the error that wraps it; only an error with no name is kept as
+	// its text, and that is what the limit bounds.
+	if result := output.ProcessingResult.TransactionError; result != nil && result.ErrorType == TransactionErrorInstructionError && result.InstructionError != nil && instrErrKeptAsText(result.InstructionError) && len(result.InstructionError.Error()) > metadataErrorTextLimit {
 		return errMetadataErrorBudget
 	}
 	balances, err := transactionAccountBalances(slotCtx, metadata.AccountKeys)

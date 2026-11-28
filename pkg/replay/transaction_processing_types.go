@@ -442,6 +442,22 @@ func agaveInstrErrName(err error) (any, error) {
 	return err.Error(), nil
 }
 
+// instrErrKeptAsText reports whether agaveInstrErrName renders err as its
+// own text: it wraps no custom code and its innermost error has no name.
+func instrErrKeptAsText(err error) bool {
+	if err == nil || errors.Is(err, sealevel.InstrErrCustom) {
+		return false
+	}
+	name := err.Error()
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if sealevel.IsCustomErr(cause) {
+			return false
+		}
+		name = cause.Error()
+	}
+	return !strings.HasPrefix(name, "InstrErr") && !strings.HasPrefix(name, "TxErr")
+}
+
 // MarshalJSON renders TransactionError in Agave's wire format: bare string
 // for unit variants, single-key object for tuple variants such as
 // {"InstructionError":[idx, inner]}.
