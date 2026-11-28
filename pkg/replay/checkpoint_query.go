@@ -378,6 +378,7 @@ func (q *CheckpointQuerier) attempt(ctx context.Context, slot uint64, signature 
 		if err := result.take(capture); err != nil {
 			return nil, fmt.Errorf("slot %d: %w", slot, err)
 		}
+		result.stamp(slotCtx)
 	}
 	result.Replay = time.Since(replayStart)
 	result.UsedHints = replay.HintedBlocks > 0
