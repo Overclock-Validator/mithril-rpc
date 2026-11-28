@@ -1334,6 +1334,9 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 
 	programAcct.Drop()
 
+	// The "consumed N of M" log line reports M as the budget before the heap
+	// cost is charged, as Agave does.
+	budgetBeforeHeap := execCtx.ComputeMeter.Remaining()
 	heapSize := execCtx.TransactionContext.ComputeBudgetLimits.UpdatedHeapBytes
 	heapCostResult := calculateHeapCost(heapSize, cu.CUHeapCostDefault)
 	err = execCtx.ComputeMeter.Consume(heapCostResult)
@@ -1399,10 +1402,8 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 	ret, _, runErr := interpreter.Run()
 	metrics.GlobalBlockReplay.SbpfInterpreterRun.AddTimingSince(start)
 	if execCtx.Log != nil && !execCtx.SkipStableLogs {
-		execCtx.logConsumed(programId, available-execCtx.ComputeMeter.Remaining(), available)
-		if runErr == nil && ret == 0 {
-			execCtx.logReturn()
-		}
+		execCtx.logConsumed(programId, available-execCtx.ComputeMeter.Remaining(), budgetBeforeHeap)
+		execCtx.logReturn(programId)
 	}
 
 	// Agave depletes the remaining transaction compute budget when the VM

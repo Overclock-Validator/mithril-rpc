@@ -2,6 +2,8 @@ package sealevel
 
 import (
 	"fmt"
+	"github.com/gagliardetto/solana-go"
+	"github.com/stretchr/testify/require"
 	"testing"
 )
 
@@ -19,4 +21,20 @@ func TestInstructionErrorLogMessage(t *testing.T) {
 			t.Fatalf("%v: got %q, want %q", tc.err, got, tc.want)
 		}
 	}
+}
+
+// The return line names the program that just ran, whoever set the data, and
+// is written whenever return data is set.
+func TestLogReturnNamesTheExecutingProgram(t *testing.T) {
+	recorder := &LogRecorder{}
+	txCtx := &TransactionCtx{}
+	txCtx.SetReturnData(solana.PublicKey{9}, []byte{1, 2, 3})
+	execCtx := &ExecutionCtx{Log: recorder, TransactionContext: txCtx}
+	execCtx.logReturn(solana.PublicKey{7})
+	require.Equal(t, []string{"Program return: " + solana.PublicKey{7}.String() + " AQID"}, recorder.Logs)
+
+	recorder.Logs = nil
+	txCtx.SetReturnData(solana.PublicKey{9}, nil)
+	execCtx.logReturn(solana.PublicKey{7})
+	require.Empty(t, recorder.Logs)
 }

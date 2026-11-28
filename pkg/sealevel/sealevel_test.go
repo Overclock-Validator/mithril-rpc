@@ -84,7 +84,7 @@ func TestInterpreter_Noop(t *testing.T) {
 
 	assert.Equal(t, log.Logs, []string{
 		"Program log: entrypoint\x00",
-		"Program log: 0x1, 0x2, 0x3, 0x4, 0x5\n",
+		"Program log: 0x1, 0x2, 0x3, 0x4, 0x5",
 	})
 }
 

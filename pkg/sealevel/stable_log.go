@@ -8,7 +8,7 @@ import (
 )
 
 // The BPF lines of Agave's stable log: "consumed" after every program run and
-// "return" after a successful run that set return data. ExecuteInstruction
+// "return" after a run that leaves return data set. ExecuteInstruction
 // writes the invoke, success and failed lines. Like those, they are written
 // only when the caller records logs (SkipStableLogs is false): simulation,
 // history capture, or a debug transaction.
@@ -17,9 +17,12 @@ func (execCtx *ExecutionCtx) logConsumed(program solana.PublicKey, consumed, ava
 	execCtx.Log.Log(fmt.Sprintf("Program %s consumed %d of %d compute units", program, consumed, available))
 }
 
-func (execCtx *ExecutionCtx) logReturn() {
-	programID, data := execCtx.TransactionContext.ReturnData()
+// logReturn writes the return data set when program finished, whoever set
+// it and whether or not program succeeded. As in Agave, the line names the
+// program that just ran, not the one that set the data.
+func (execCtx *ExecutionCtx) logReturn(program solana.PublicKey) {
+	_, data := execCtx.TransactionContext.ReturnData()
 	if len(data) > 0 {
-		execCtx.Log.Log("Program return: " + programID.String() + " " + base64.StdEncoding.EncodeToString(data))
+		execCtx.Log.Log("Program return: " + program.String() + " " + base64.StdEncoding.EncodeToString(data))
 	}
 }
