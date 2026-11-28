@@ -1322,6 +1322,8 @@ func transferInternal(execCtx *ExecutionCtx, fromAcctIdx uint64, toAcctIdx uint6
 	}
 
 	if lamports > from.Lamports() {
+		// Checked here as well as in logMessage, so the line is not
+		// formatted when nobody records it.
 		if execCtx.Log != nil && !execCtx.SkipStableLogs {
 			execCtx.logMessage(fmt.Sprintf("Transfer: insufficient lamports %d, need %d", from.Lamports(), lamports))
 		}

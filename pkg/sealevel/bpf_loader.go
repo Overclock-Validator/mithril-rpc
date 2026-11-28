@@ -1656,14 +1656,14 @@ func mapVirtualAddressSpaceRunErr(execCtx *ExecutionCtx, err error, inputRegions
 	return err
 }
 
-// normalizeProgramRunErr maps a program's exit to an instruction error. A
-// failed cross-program call reaches here wrapped, and reports the callee's
-// custom code, as Agave does. This chooses the reported error only: the
-// instruction fails either way.
 // vmFailureOutOfCompute is the VM's message when a program runs out of
 // compute units between syscalls.
 const vmFailureOutOfCompute = "exceeded CUs meter at BPF instruction"
 
+// normalizeProgramRunErr maps a program's exit to an instruction error. A
+// failed cross-program call reaches here wrapped, and reports the callee's
+// custom code, as Agave does. This chooses the reported error only: the
+// instruction fails either way.
 func normalizeProgramRunErr(err error) error {
 	if err == nil {
 		return nil
