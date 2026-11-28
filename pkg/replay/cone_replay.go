@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
@@ -57,6 +58,9 @@ type blockCone struct {
 	index    int
 	executed int // transactions executed in full, the target included
 	skipped  int // recorded failures in the cone: only their fee is applied
+	// loadTime and loopTime are set by the block run: loading accounts and
+	// updating sysvars, and the transaction loop.
+	loadTime, loopTime time.Duration
 	// final lists the accounts the target wrote that no later transaction of
 	// the block writes.
 	final []solana.PublicKey

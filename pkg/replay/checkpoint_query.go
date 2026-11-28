@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/gagliardetto/solana-go"
@@ -71,6 +72,11 @@ type CheckpointQuerier struct {
 	historyDeclined, historyDisagreed atomic.Int64
 	// lastHistoryRefusal is the latest reason (a string), for diagnosis.
 	lastHistoryRefusal atomic.Value
+	// featureAccounts caches the feature gate accounts per epoch
+	// (history_query.go).
+	featuresMu      sync.Mutex
+	featureKeys     []solana.PublicKey
+	featureAccounts map[uint64][]*accounts.Account
 	// lastHistoryDisagreement is the latest result that did not match.
 	lastHistoryDisagreement atomic.Value
 }
@@ -116,6 +122,9 @@ type TransactionReplay struct {
 	// is the comparison with the recorded state).
 	HistorySetup   HistorySetup
 	HistoryExecute time.Duration
+	// ConeLoad is resolving lookups and loading the cone's accounts and the
+	// bank's sysvars inside the block; ConeLoop running the transactions.
+	ConeLoad, ConeLoop time.Duration
 	// FromCone is set when only the transaction's cone inside its block was
 	// executed and checked against the recorded state; ConeFellBack when
 	// that was tried, did not reproduce it, and the whole block answered.

@@ -165,6 +165,31 @@ func historyResumeRecord(ctx context.Context, h *historyAccounts, parent history
 	return record, nil
 }
 
+// epochFeatureAccounts returns the feature gate accounts as of slot, read once
+// per epoch and then shared.
+func (q *CheckpointQuerier) epochFeatureAccounts(ctx context.Context, source *historyAccounts, slot, epoch uint64) ([]solana.PublicKey, []*accounts.Account, error) {
+	q.featuresMu.Lock()
+	defer q.featuresMu.Unlock()
+	if q.featureKeys == nil {
+		for _, gate := range features.AllFeatureGates {
+			q.featureKeys = append(q.featureKeys, gate.Address)
+		}
+		q.featureAccounts = make(map[uint64][]*accounts.Account)
+	}
+	if cached, ok := q.featureAccounts[epoch]; ok {
+		return q.featureKeys, cached, nil
+	}
+	loaded, err := source.at(ctx, slot, q.featureKeys)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(q.featureAccounts) >= 4 {
+		clear(q.featureAccounts)
+	}
+	q.featureAccounts[epoch] = loaded
+	return q.featureKeys, loaded, nil
+}
+
 // blockhashQueueAfter extends the recent blockhash queue of a chunk's last
 // block by the folded blocks after it (newest first, as the queue is), and
 // returns it with the blockhash last pushed out of it.
@@ -266,14 +291,20 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	if err := sealevel.RangeBankSysvarAddresses(func(key solana.PublicKey) error { bankKeys = append(bankKeys, key); return nil }); err != nil {
 		return nil, err
 	}
-	for _, gate := range features.AllFeatureGates {
-		bankKeys = append(bankKeys, gate.Address)
-	}
 	bankAccounts, err := source.at(ctx, parent.Slot, bankKeys)
 	if err != nil {
 		return nil, err
 	}
 	tail.preload(bankKeys, bankAccounts)
+	// Feature accounts are read once per epoch: a feature is activated only
+	// at an epoch boundary, so which ones are active is the same for every
+	// slot of an epoch. (An account for a feature still pending may appear
+	// during the epoch; absent or pending, it is not active.)
+	featureKeys, featureAccounts, err := q.epochFeatureAccounts(ctx, source, parent.Slot, schedule.GetEpoch(parent.Slot))
+	if err != nil {
+		return nil, err
+	}
+	tail.preload(featureKeys, featureAccounts)
 	lap(&parts.BankAccounts, &mark)
 	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, q.Workers)
 	if err != nil {
@@ -300,6 +331,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		return nil, err
 	}
 	result.HistoryExecute = time.Since(replayStart)
+	result.ConeLoad, result.ConeLoop = cone.loadTime, cone.loopTime
 	// What the target wrote, against history as of its own block.
 	after, err := source.at(ctx, slot, cone.final)
 	if err != nil {
@@ -313,7 +345,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 		acct, known := recorded[key]
 		return acct, known
 	}); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w (block leader %s, target is transaction %d of %d)", err, block.Leader, cone.index, len(block.Transactions))
 	}
 	if err := result.take(capture); err != nil {
 		return nil, err

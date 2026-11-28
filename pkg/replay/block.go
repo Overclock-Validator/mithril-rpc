@@ -5520,6 +5520,8 @@ func processBlockWithResults(
 	}
 	if !block.PrivateReplay {
 		metrics.GlobalBlockReplay.LoadBlockAccounts.AddTimingSince(start)
+	} else if use := blockHintUse(block); use != nil && use.cone != nil {
+		use.cone.loadTime = time.Since(start)
 	}
 
 	slotCtxSetupStart := time.Now()
@@ -5578,6 +5580,7 @@ func processBlockWithResults(
 	metadata.finishGroup(groupMetadata)
 	slotCtx.TotalComputeUnitsConsumed = totalComputeUnitsConsumed
 	if cone != nil {
+		cone.loopTime = time.Since(start)
 		// The block is not finished: no end-of-block phase, bank hash or
 		// publication. The bank is only good for reading what the cone left.
 		exec.sigverifyWg.Wait()
