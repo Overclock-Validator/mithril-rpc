@@ -39,6 +39,8 @@ var (
 	errMetadataBlockBudget  = fmt.Errorf("%w: the block's limit", errMetadataBudget)
 	errMetadataInnerBudget  = fmt.Errorf("%w: inner instructions over the record limit", errMetadataBudget)
 	errMetadataLogBudget    = fmt.Errorf("%w: log lines over the record limit", errMetadataBudget)
+	errMetadataReturnBudget = fmt.Errorf("%w: return data over the record limit", errMetadataBudget)
+	errMetadataErrorBudget  = fmt.Errorf("%w: the instruction error's text is too long", errMetadataBudget)
 )
 
 // Reservations are monotonic for the block, including failed captures. Workers
@@ -126,7 +128,7 @@ func (metadata *transactionMetadata) reserveExecution(budget *metadataBudget, ex
 	}
 	_, data := execCtx.TransactionContext.ReturnData()
 	if !add(uint64(len(data))) {
-		return errMetadataBudget
+		return errMetadataReturnBudget
 	}
 	return metadata.reserve(budget, bytes)
 }

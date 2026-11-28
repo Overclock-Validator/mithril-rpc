@@ -87,7 +87,7 @@ func (metadata *transactionMetadata) finish(slotCtx *sealevel.SlotCtx, tx *solan
 		return err
 	}
 	if result := output.ProcessingResult.TransactionError; result != nil && result.ErrorType == TransactionErrorInstructionError && result.InstructionError != nil && len(result.InstructionError.Error()) > metadataErrorTextLimit {
-		return errMetadataBudget
+		return errMetadataErrorBudget
 	}
 	balances, err := transactionAccountBalances(slotCtx, metadata.AccountKeys)
 	if err != nil {
