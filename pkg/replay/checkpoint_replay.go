@@ -321,6 +321,8 @@ type CheckpointReplay struct {
 	statuses      *TransactionStatusCache
 	hashes        *persistedTracker
 
+	// bank is the bank the replay started on.
+	bank          *ChainTipSnapshot
 	parent        *sealevel.SlotCtx
 	parentSysvars *sealevel.BankSysvars
 	blockHeight   uint64
@@ -396,7 +398,7 @@ func newCheckpointReplayFrom(ctx context.Context, db *accountsdb.AccountsDb, tai
 	return &CheckpointReplay{
 		db: db, tail: tail, epochSchedule: schedule, workers: max(1, workers),
 		statuses: NewTransactionStatusCache(), hashes: &persistedTracker{},
-		parent: parent, parentSysvars: bank.BankSysvars, blockHeight: bank.BlockHeight, epoch: parent.Epoch,
+		bank: bank, parent: parent, parentSysvars: bank.BankSysvars, blockHeight: bank.BlockHeight, epoch: parent.Epoch,
 	}, nil
 }
 

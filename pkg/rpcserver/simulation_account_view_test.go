@@ -131,11 +131,11 @@ func TestSimulationAccountFenceRejectsUnpublishedReplacement(t *testing.T) {
 	reader.replace(&accounts.Account{Key: key, Lamports: 10})
 	publishSimulationTestTip(t, server, reader)
 	reader.replace(&accounts.Account{Key: key, Lamports: 20})
-	_, _, _, _, _, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true)
+	_, _, _, _, _, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true, nil)
 	require.Error(t, err)
 	require.Zero(t, reader.reads, "old parameters must not read an unpublished replacement")
 	publishSimulationTestTip(t, server, reader)
-	_, _, view, _, _, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true)
+	_, _, view, _, _, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true, nil)
 	require.NoError(t, err)
 	acct, err := view.GetAccount(150, key)
 	require.NoError(t, err)
@@ -172,7 +172,7 @@ func TestSimulationAccountCaptureRefusesStorageErrorsAndCancellation(t *testing.
 				reader.hook = func(key solana.PublicKey) { reader.replace(&accounts.Account{Key: key, Lamports: 1}) }
 			}
 			publishSimulationTestTip(t, server, reader)
-			_, _, _, _, _, err := server.prepareSimulation(ctx, tx, "processed", nil, nil, true)
+			_, _, _, _, _, err := server.prepareSimulation(ctx, tx, "processed", nil, nil, true, nil)
 			require.Error(t, err)
 			if failure == "storage" {
 				require.ErrorIs(t, err, ioErr)
@@ -201,7 +201,7 @@ func TestSimulationAccountCaptureIncludesLargeCPIProgramData(t *testing.T) {
 		programData: {Key: programData, Lamports: 1, Data: make([]byte, 128<<10)},
 	}}
 	publishSimulationTestTip(t, server, reader)
-	_, _, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true)
+	_, _, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true, nil)
 	require.NoError(t, err)
 	require.Nil(t, lookupErr)
 	acct, err := view.GetAccount(150, programData)

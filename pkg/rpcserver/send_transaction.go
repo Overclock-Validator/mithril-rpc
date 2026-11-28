@@ -111,7 +111,7 @@ func (rpcServer *RpcServer) SendTransaction(ctx context.Context, p jsonrpc.RawPa
 	}
 	// As in Agave, the preflight-commitment bank sanitizes the transaction and
 	// resolves its lookup tables even when preflight is skipped.
-	slotCtx, resolved, view, _, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.preflightCommitment, conf.minContextSlot, nil, !conf.skipPreflight)
+	slotCtx, resolved, view, _, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.preflightCommitment, conf.minContextSlot, nil, !conf.skipPreflight, nil)
 	if err != nil {
 		return "", err
 	}

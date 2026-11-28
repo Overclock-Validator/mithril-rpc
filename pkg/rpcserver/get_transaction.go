@@ -71,6 +71,9 @@ type TransactionReplayer interface {
 	// describes it without executing it where it can.
 	ReplayBlock(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
 	BlockHeader(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
+	// BankAt rebuilds the bank after the folded block at a slot, for
+	// simulating on past state.
+	BankAt(ctx context.Context, slot uint64) (*replay.HistoryBank, error)
 }
 
 // InitTransactionReplayer makes getTransaction answer by replay when the node

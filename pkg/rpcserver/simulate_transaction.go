@@ -118,7 +118,16 @@ type simulateTransactionConfig struct {
 	commitment             string
 	minContextSlot         *uint64
 	accounts               *simulateAccountsConfig
+	// past, when set, simulates on the bank after a folded slot (the slot
+	// and accountOverrides options, which are this node's own extensions).
+	past *simulatePast
 }
+
+// Limits on a past-slot simulation's account overrides.
+const (
+	maxSimulationOverrides    = 64
+	maxSimulationOverrideData = 10 << 20
+)
 
 type simulateAccountsConfig struct {
 	addresses []string
@@ -226,7 +235,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 			}
 		}
 	}
-	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseKeys, true)
+	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseKeys, true, conf.past)
 	if err != nil {
 		return SimulateTransactionResp{}, err
 	}
@@ -482,6 +491,13 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 			Addresses []string `json:"addresses"`
 			Encoding  string   `json:"encoding"`
 		} `json:"accounts"`
+		Slot             *uint64 `json:"slot"`
+		AccountOverrides map[string]struct {
+			Lamports   *uint64 `json:"lamports"`
+			Data       *string `json:"data"`
+			Owner      *string `json:"owner"`
+			Executable *bool   `json:"executable"`
+		} `json:"accountOverrides"`
 	}
 	if err := json.Unmarshal(params[1], &options); err != nil {
 		return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid simulateTransaction config: %v", err)}
@@ -511,6 +527,44 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 			addresses: options.Accounts.Addresses,
 			encoding:  options.Accounts.Encoding,
 		}
+	}
+	if options.Slot == nil {
+		if len(options.AccountOverrides) > 0 {
+			return conf, &InvalidParamsError{Message: "accountOverrides needs slot"}
+		}
+		return conf, nil
+	}
+	if options.MinContextSlot != nil {
+		return conf, &InvalidParamsError{Message: "minContextSlot may not be used with slot"}
+	}
+	if len(options.AccountOverrides) > maxSimulationOverrides {
+		return conf, &InvalidParamsError{Message: fmt.Sprintf("too many accountOverrides; max %d", maxSimulationOverrides)}
+	}
+	conf.past = &simulatePast{slot: *options.Slot, overrides: make(map[solana.PublicKey]accountOverride, len(options.AccountOverrides))}
+	for address, fields := range options.AccountOverrides {
+		key, err := solana.PublicKeyFromBase58(address)
+		if err != nil {
+			return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid accountOverrides address %q", address)}
+		}
+		if sealevel.IsBankSysvarAccount(key) {
+			return conf, &InvalidParamsError{Message: fmt.Sprintf("accountOverrides cannot replace the sysvar %s", address)}
+		}
+		change := accountOverride{lamports: fields.Lamports, executable: fields.Executable}
+		if fields.Data != nil {
+			data, err := base64.StdEncoding.DecodeString(*fields.Data)
+			if err != nil || len(data) > maxSimulationOverrideData {
+				return conf, &InvalidParamsError{Message: fmt.Sprintf("accountOverrides data of %s must be base64, at most %d bytes", address, maxSimulationOverrideData)}
+			}
+			change.data, change.hasData = data, true
+		}
+		if fields.Owner != nil {
+			owner, err := solana.PublicKeyFromBase58(*fields.Owner)
+			if err != nil {
+				return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid accountOverrides owner for %s", address)}
+			}
+			change.owner = &owner
+		}
+		conf.past.overrides[key] = change
 	}
 	return conf, nil
 }

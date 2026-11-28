@@ -36,6 +36,8 @@ type simulationAccounts struct {
 	remaining uint64
 	sealed    bool
 	err       error
+	// overridden names the accounts already replaced by a request override.
+	overridden map[solana.PublicKey]bool
 }
 
 func (view *simulationAccounts) capture(ctx context.Context, key solana.PublicKey) {
@@ -212,12 +214,128 @@ func viewExecutionBank(ctx context.Context, r *bankview.Read) (*replay.ChainTipS
 	}, nil
 }
 
+// simulatePast makes a simulation run on the bank after a folded slot, read
+// from account history, with some accounts replaced.
+type simulatePast struct {
+	slot      uint64
+	overrides map[solana.PublicKey]accountOverride
+}
+
+// accountOverride replaces fields of one account before a simulation; a nil
+// field keeps the account's own value.
+type accountOverride struct {
+	lamports   *uint64
+	data       []byte
+	hasData    bool
+	owner      *solana.PublicKey
+	executable *bool
+}
+
+func (server *RpcServer) pastBank(ctx context.Context, slot uint64) (*replay.HistoryBank, error) {
+	if server.transactionReplayer == nil {
+		return nil, &InvalidParamsError{Message: "this node keeps no account history to simulate on a past slot"}
+	}
+	bank, err := server.transactionReplayer.BankAt(ctx, slot)
+	if err != nil {
+		return nil, replayedBlockRPCError(ctx, slot, err)
+	}
+	if bank == nil || bank.Bank == nil || bank.Read == nil {
+		return nil, &BlockNotAvailableError{Slot: slot}
+	}
+	return bank, nil
+}
+
+// captureSimulation reads from source every account the transaction can load
+// on bank, and builds the request's own bank context over that capture.
+func (server *RpcServer) captureSimulation(ctx context.Context, bank *replay.ChainTipSnapshot, source simulationAccountSource, tx *solana.Transaction, responseKeys []solana.PublicKey, captureExecution bool, overrides map[solana.PublicKey]accountOverride) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.TransactionError, error) {
+	view := &simulationAccounts{bank: bank, source: source, accounts: make(map[solana.PublicKey]*accounts.Account), remaining: maxSimulationAccountBytes}
+	slotCtx, err := newSimulationBankContext(bank, server.acctsDb, view)
+	if err != nil {
+		return nil, nil, view, nil, err
+	}
+	slotCtx.TraceCtx = ctx
+	for _, lookup := range tx.Message.AddressTableLookups {
+		view.capture(ctx, lookup.AccountKey)
+		view.override(lookup.AccountKey, overrides)
+	}
+	resolved, txErr := replay.ResolveAddressTableLookups(slotCtx, tx)
+	if txErr == nil && captureExecution {
+		for _, key := range append(append([]solana.PublicKey(nil), resolved.Message.AccountKeys...), responseKeys...) {
+			view.capture(ctx, key)
+			view.override(key, overrides)
+		}
+		for _, key := range resolved.Message.AccountKeys {
+			acct := view.accounts[key]
+			if acct == nil {
+				continue
+			}
+			if acct.Owner != addresses.NativeLoaderAddr {
+				view.capture(ctx, solana.PublicKey(acct.Owner))
+				view.override(solana.PublicKey(acct.Owner), overrides)
+			}
+			if acct.Owner == addresses.BpfLoaderUpgradeableAddr {
+				state, decodeErr := sealevel.UnmarshalUpgradeableLoaderState(acct.Data)
+				if decodeErr == nil && state.Type == sealevel.UpgradeableLoaderStateTypeProgram {
+					view.capture(ctx, state.Program.ProgramDataAddress)
+					view.override(state.Program.ProgramDataAddress, overrides)
+				}
+			}
+			if sealevel.IsInitializedTokenAccount(acct) {
+				mint := publicKeyFromOffset(acct.Data, tokenAccountMintOffset)
+				view.capture(ctx, mint)
+				view.override(mint, overrides)
+			}
+		}
+	}
+	return slotCtx, resolved, view, txErr, view.err
+}
+
+// override replaces the captured account at key by its override, once.
+func (view *simulationAccounts) override(key solana.PublicKey, overrides map[solana.PublicKey]accountOverride) {
+	change, ok := overrides[key]
+	if !ok || view.err != nil || view.overridden[key] {
+		return
+	}
+	acct := view.accounts[key]
+	if acct == nil {
+		acct = &accounts.Account{Key: key, Owner: addresses.SystemProgramAddr, RentEpoch: math.MaxUint64}
+	} else {
+		acct = acct.Clone()
+	}
+	if change.lamports != nil {
+		acct.Lamports = *change.lamports
+	}
+	if change.hasData {
+		if uint64(len(change.data)) > view.remaining {
+			view.err = accountsdb.ErrAccountDataLimit
+			return
+		}
+		view.remaining -= uint64(len(change.data))
+		acct.Data = append([]byte(nil), change.data...)
+	}
+	if change.owner != nil {
+		acct.Owner = *change.owner
+	}
+	if change.executable != nil {
+		acct.Executable = *change.executable
+	}
+	if view.overridden == nil {
+		view.overridden = make(map[solana.PublicKey]bool)
+	}
+	view.overridden[key] = true
+	if acct.Lamports == 0 {
+		view.accounts[key] = nil
+		return
+	}
+	view.accounts[key] = acct
+}
+
 // prepareSimulation captures, inside one validated bank-view read at the
 // requested commitment, every account the transaction can load, then seals the
 // capture so execution never reads live state. A fork switch or fold that
 // overlaps the capture invalidates the read and bankview.Publisher.Do runs
 // the capture again.
-func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseKeys []solana.PublicKey, captureExecution bool) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
+func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseKeys []solana.PublicKey, captureExecution bool, past *simulatePast) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
 	if server.acctsDb == nil {
 		return nil, nil, nil, nil, nil, fmt.Errorf("node has no simulation accounts database")
 	}
@@ -239,45 +357,24 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 		bank     *replay.ChainTipSnapshot
 		txErr    *replay.TransactionError
 	)
-	err := server.readView(ctx, conf, func(r *bankview.Read) error {
-		var err error
-		if bank, err = viewExecutionBank(ctx, r); err != nil {
-			return err
+	var err error
+	if past != nil {
+		// A past slot is fixed: no bank view has to stay valid around it.
+		var from *replay.HistoryBank
+		if from, err = server.pastBank(ctx, past.slot); err == nil {
+			bank = from.Bank
+			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, from, tx, responseKeys, captureExecution, past.overrides)
 		}
-		view = &simulationAccounts{bank: bank, source: viewSimulationSource{r: r}, accounts: make(map[solana.PublicKey]*accounts.Account), remaining: maxSimulationAccountBytes}
-		if slotCtx, err = newSimulationBankContext(bank, server.acctsDb, view); err != nil {
-			return err
-		}
-		slotCtx.TraceCtx = ctx
-		for _, lookup := range tx.Message.AddressTableLookups {
-			view.capture(ctx, lookup.AccountKey)
-		}
-		resolved, txErr = replay.ResolveAddressTableLookups(slotCtx, tx)
-		if txErr == nil && captureExecution {
-			for _, key := range append(append([]solana.PublicKey(nil), resolved.Message.AccountKeys...), responseKeys...) {
-				view.capture(ctx, key)
+	} else {
+		err = server.readView(ctx, conf, func(r *bankview.Read) error {
+			var err error
+			if bank, err = viewExecutionBank(ctx, r); err != nil {
+				return err
 			}
-			for _, key := range resolved.Message.AccountKeys {
-				acct := view.accounts[key]
-				if acct == nil {
-					continue
-				}
-				if acct.Owner != addresses.NativeLoaderAddr {
-					view.capture(ctx, solana.PublicKey(acct.Owner))
-				}
-				if acct.Owner == addresses.BpfLoaderUpgradeableAddr {
-					state, decodeErr := sealevel.UnmarshalUpgradeableLoaderState(acct.Data)
-					if decodeErr == nil && state.Type == sealevel.UpgradeableLoaderStateTypeProgram {
-						view.capture(ctx, state.Program.ProgramDataAddress)
-					}
-				}
-				if sealevel.IsInitializedTokenAccount(acct) {
-					view.capture(ctx, publicKeyFromOffset(acct.Data, tokenAccountMintOffset))
-				}
-			}
-		}
-		return view.err
-	})
+			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, viewSimulationSource{r: r}, tx, responseKeys, captureExecution, nil)
+			return err
+		})
+	}
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}

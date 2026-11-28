@@ -204,6 +204,88 @@ func blockhashQueueAfter(chunk *history.ChunkBank, later []history.SlotBank) ([]
 	return queue, evicted
 }
 
+// historySource opens account history together with the durable store, for
+// reading accounts as of slot or an earlier folded slot.
+func (q *CheckpointQuerier) historySource(slot uint64) (*historyAccounts, error) {
+	store := q.DB.History()
+	if store == nil {
+		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
+	}
+	// The durable store first, then history: see historyAccounts.
+	boundaries, err := q.DB.CheckpointBoundaries()
+	if err != nil {
+		return nil, err
+	}
+	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
+		return nil, fmt.Errorf("%w: slot %d is not folded yet", errHistoryCannotAnswer, slot)
+	}
+	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
+	if err != nil {
+		return nil, err
+	}
+	return &historyAccounts{store: store, view: view}, nil
+}
+
+// bankFromHistory rebuilds the bank the folded block of record at left: a
+// replay standing on it, reading accounts as of that slot.
+func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *historyAccounts, at history.SlotBank, schedule *sealevel.SysvarEpochSchedule, workers int, parts *HistorySetup, mark *time.Time) (*CheckpointReplay, error) {
+	lap := func(into *time.Duration, since *time.Time) {
+		now := time.Now()
+		*into = now.Sub(*since)
+		*since = now
+	}
+	tail := &checkpointTail{overlay: accounts.NewWorkingSet(), preloaded: map[solana.PublicKey]*accounts.Account{},
+		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
+			return accountsAtInParts(ctx, source, at.Slot, keys, workers)
+		}}
+	// The bank is built from every sysvar and feature account as of the
+	// parent: read them in one batch, not one by one.
+	var bankKeys []solana.PublicKey
+	if err := sealevel.RangeBankSysvarAddresses(func(key solana.PublicKey) error { bankKeys = append(bankKeys, key); return nil }); err != nil {
+		return nil, err
+	}
+	bankAccounts, err := source.at(ctx, at.Slot, bankKeys)
+	if err != nil {
+		return nil, err
+	}
+	tail.preload(bankKeys, bankAccounts)
+	lap(&parts.BankAccounts, mark)
+	// The record needs the clock and the slot hashes: taken from the batch
+	// just read, not read again.
+	var clockAccount, slotHashesAccount *accounts.Account
+	for i, key := range bankKeys {
+		switch key {
+		case sealevel.SysvarClockAddr:
+			clockAccount = bankAccounts[i]
+		case sealevel.SysvarSlotHashesAddr:
+			slotHashesAccount = bankAccounts[i]
+		}
+	}
+	record, err := historyResumeRecord(source, at, schedule.GetEpoch(at.Slot), clockAccount, slotHashesAccount)
+	if err != nil {
+		return nil, err
+	}
+	lap(&parts.Queue, mark)
+	// Feature accounts are read once per epoch: a feature is activated only
+	// at an epoch boundary, so which ones are active is the same for every
+	// slot of an epoch. (An account for a feature still pending may appear
+	// during the epoch; absent or pending, it is not active.)
+	featureKeys, featureAccounts, err := q.epochFeatureAccounts(ctx, source, at.Slot, schedule.GetEpoch(at.Slot))
+	if err != nil {
+		return nil, err
+	}
+	tail.preload(featureKeys, featureAccounts)
+	lap(&parts.Features, mark)
+	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, workers)
+	if err != nil {
+		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, at.Slot, err)
+	}
+	if !bytes.Equal(replay.parent.Blockhash[:], at.Blockhash[:]) {
+		return nil, fmt.Errorf("%w: rebuilt bank at slot %d has another blockhash", errHistoryCannotAnswer, at.Slot)
+	}
+	return replay, nil
+}
+
 // historyStart is a replay standing on the bank of a folded block's parent,
 // rebuilt from account history, with the block itself decoded.
 type historyStart struct {
@@ -225,23 +307,11 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 		*since = now
 	}
 	mark := start
-	store := q.DB.History()
-	if store == nil {
-		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
-	}
-	// The durable store first, then history: see historyAccounts.
-	boundaries, err := q.DB.CheckpointBoundaries()
+	source, err := q.historySource(slot)
 	if err != nil {
 		return nil, err
 	}
-	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
-		return nil, fmt.Errorf("%w: slot %d is not folded yet", errHistoryCannotAnswer, slot)
-	}
-	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
-	if err != nil {
-		return nil, err
-	}
-	source := &historyAccounts{store: store, view: view}
+	store := source.store
 	lap(&parts.View, &mark)
 
 	target, err := store.BankAt(slot)
@@ -282,54 +352,9 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 	if schedule.GetEpoch(parent.Slot) != schedule.GetEpoch(slot) {
 		return nil, ErrCheckpointReplayCrossesEpoch
 	}
-	tail := &checkpointTail{overlay: accounts.NewWorkingSet(), preloaded: map[solana.PublicKey]*accounts.Account{},
-		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
-			return accountsAtInParts(ctx, source, parent.Slot, keys, workers)
-		}}
-	// The bank is built from every sysvar and feature account as of the
-	// parent: read them in one batch, not one by one.
-	var bankKeys []solana.PublicKey
-	if err := sealevel.RangeBankSysvarAddresses(func(key solana.PublicKey) error { bankKeys = append(bankKeys, key); return nil }); err != nil {
-		return nil, err
-	}
-	bankAccounts, err := source.at(ctx, parent.Slot, bankKeys)
+	replay, err := q.bankFromHistory(ctx, source, parent, schedule, workers, &parts, &mark)
 	if err != nil {
 		return nil, err
-	}
-	tail.preload(bankKeys, bankAccounts)
-	lap(&parts.BankAccounts, &mark)
-	// The record needs the clock and the slot hashes: taken from the batch
-	// just read, not read again.
-	var clockAccount, slotHashesAccount *accounts.Account
-	for i, key := range bankKeys {
-		switch key {
-		case sealevel.SysvarClockAddr:
-			clockAccount = bankAccounts[i]
-		case sealevel.SysvarSlotHashesAddr:
-			slotHashesAccount = bankAccounts[i]
-		}
-	}
-	record, err := historyResumeRecord(source, parent, schedule.GetEpoch(parent.Slot), clockAccount, slotHashesAccount)
-	if err != nil {
-		return nil, err
-	}
-	lap(&parts.Queue, &mark)
-	// Feature accounts are read once per epoch: a feature is activated only
-	// at an epoch boundary, so which ones are active is the same for every
-	// slot of an epoch. (An account for a feature still pending may appear
-	// during the epoch; absent or pending, it is not active.)
-	featureKeys, featureAccounts, err := q.epochFeatureAccounts(ctx, source, parent.Slot, schedule.GetEpoch(parent.Slot))
-	if err != nil {
-		return nil, err
-	}
-	tail.preload(featureKeys, featureAccounts)
-	lap(&parts.Features, &mark)
-	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, workers)
-	if err != nil {
-		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
-	}
-	if !bytes.Equal(replay.parent.Blockhash[:], parent.Blockhash[:]) {
-		return nil, fmt.Errorf("%w: rebuilt bank at slot %d has another blockhash", errHistoryCannotAnswer, parent.Slot)
 	}
 
 	lap(&parts.Bank, &mark)

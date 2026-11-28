@@ -102,7 +102,7 @@ func TestSimulationDurableNonceUsesSelectedBank(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, replay.TransactionErrorBlockhashNotFound, txErr.ErrorType)
 			for _, candidate := range []*solana.Transaction{tx, wrongTx} {
-				ctx, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), candidate, check.commitment, nil, nil, true)
+				ctx, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), candidate, check.commitment, nil, nil, true, nil)
 				require.NoError(t, err)
 				require.Nil(t, lookupErr)
 				err = server.preflightSendTransaction(t.Context(), resolved, ctx)

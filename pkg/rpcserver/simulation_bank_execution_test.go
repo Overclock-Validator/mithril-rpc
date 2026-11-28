@@ -86,7 +86,7 @@ func TestSimulationExecutesTransferAgainstSelectedBankHTTP(t *testing.T) {
 		require.Positive(t, *reply.Result.Value.UnitsConsumed)
 		// Exercise the same signed transaction through real preflight execution,
 		// but never forward it to a public TPU or submit an on-chain transaction.
-		ctx, resolved, view, _, lookupErr, err := rpc.prepareSimulation(t.Context(), tx, check.commitment, nil, nil, true)
+		ctx, resolved, view, _, lookupErr, err := rpc.prepareSimulation(t.Context(), tx, check.commitment, nil, nil, true, nil)
 		require.NoError(t, err)
 		require.Nil(t, lookupErr)
 		require.NoError(t, rpc.preflightSendTransaction(context.Background(), resolved, ctx))
@@ -171,7 +171,7 @@ func testSelectedUpgradeableProgramData(t *testing.T, gates []features.FeatureGa
 		AccountKeys: solana.PublicKeySlice{payer.PublicKey(), program}, RecentBlockhash: root.LastBlockhash,
 		Instructions: []solana.CompiledInstruction{{ProgramIDIndex: 1}},
 	}}
-	ctx, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "finalized", nil, nil, true)
+	ctx, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "finalized", nil, nil, true, nil)
 	require.NoError(t, err)
 	require.Nil(t, lookupErr)
 	before, err := ctx.GetAccount(program)
@@ -235,7 +235,7 @@ func TestSimulationAddressTablesFollowSelectedBankWithoutMutatingWire(t *testing
 		commitment string
 		address    solana.PublicKey
 	}{{"finalized", rootAddress}, {"processed", tipAddress}} {
-		_, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, check.commitment, nil, nil, true)
+		_, resolved, view, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, check.commitment, nil, nil, true, nil)
 		require.NoError(t, err)
 		require.Nil(t, lookupErr)
 		require.Equal(t, check.address, resolved.Message.AccountKeys[1])
@@ -247,7 +247,7 @@ func TestSimulationAddressTablesFollowSelectedBankWithoutMutatingWire(t *testing
 	}
 	reader.replace(simulationLookupTable(t, table, 150, tipAddress))
 	publishSimulationTestTip(t, server, reader)
-	_, _, _, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true)
+	_, _, _, _, lookupErr, err := server.prepareSimulation(t.Context(), tx, "processed", nil, nil, true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, lookupErr, "an address appended in the selected slot is still warming up")
 }
