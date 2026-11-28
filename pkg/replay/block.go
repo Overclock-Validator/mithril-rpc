@@ -681,6 +681,9 @@ func loadBlockAccountsAndUpdateSysvars(
 	// Hints read back from account history name accounts by position, which
 	// only now can be turned into keys.
 	resolvePendingHints(block)
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		use.cone.lookupTime = time.Since(phaseStart)
+	}
 
 	// Live ALT transactions have no RPC metadata, so their account accesses are
 	// knowable only after lookup resolution. Extract their compact accesses and
@@ -720,6 +723,9 @@ func loadBlockAccountsAndUpdateSysvars(
 	phaseStart = time.Now()
 	slotAccts, batchStats, err := getAccountsBatchSharedWithStats(ctx, accountsDb, block.Slot, dedupedAccts)
 	metrics.GlobalBlockReplay.AccountLoader.SourceBatch.AddTimingSince(phaseStart)
+	if use := blockHintUse(block); use != nil && use.cone != nil {
+		use.cone.batchTime, use.cone.batchAccounts = time.Since(phaseStart), len(dedupedAccts)
+	}
 	recordAccountLoaderBatchStats(&metrics.GlobalBlockReplay.AccountLoader, batchStats)
 	if err != nil {
 		return nil, nil, 0, bankSysvars, err

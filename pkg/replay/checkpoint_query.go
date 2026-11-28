@@ -125,6 +125,10 @@ type TransactionReplay struct {
 	// ConeLoad is resolving lookups and loading the cone's accounts and the
 	// bank's sysvars inside the block; ConeLoop running the transactions.
 	ConeLoad, ConeLoop time.Duration
+	// ConeLookups is the part of ConeLoad spent resolving the block's address
+	// lookups; ConeBatch the part reading the cone's ConeAccounts accounts.
+	ConeLookups, ConeBatch time.Duration
+	ConeAccounts           int
 	// FromCone is set when only the transaction's cone inside its block was
 	// executed and checked against the recorded state; ConeFellBack when
 	// that was tried, did not reproduce it, and the whole block answered.

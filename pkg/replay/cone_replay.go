@@ -61,6 +61,10 @@ type blockCone struct {
 	// loadTime and loopTime are set by the block run: loading accounts and
 	// updating sysvars, and the transaction loop.
 	loadTime, loopTime time.Duration
+	// lookupTime is resolving the block's address lookups (and slot hashes);
+	// batchTime reading batchAccounts accounts for the cone.
+	lookupTime, batchTime time.Duration
+	batchAccounts         int
 	// final lists the accounts the target wrote that no later transaction of
 	// the block writes.
 	final []solana.PublicKey

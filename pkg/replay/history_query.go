@@ -340,6 +340,7 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	}
 	result.HistoryExecute = time.Since(replayStart)
 	result.ConeLoad, result.ConeLoop = cone.loadTime, cone.loopTime
+	result.ConeLookups, result.ConeBatch, result.ConeAccounts = cone.lookupTime, cone.batchTime, cone.batchAccounts
 	// What the target wrote, against history as of its own block.
 	after, err := source.at(ctx, slot, cone.final)
 	if err != nil {
