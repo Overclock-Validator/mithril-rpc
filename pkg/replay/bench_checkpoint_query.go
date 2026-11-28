@@ -662,11 +662,11 @@ func (q *benchBlockQueries) report() {
 		at := func(p float64) float64 { return sorted[min(len(sorted)-1, int(float64(len(sorted))*p))] }
 		return fmt.Sprintf("%.1f/%.1f/%.1f", at(0.5), at(0.9), at(1))
 	}
-	mlog.Log.Infof("bench block query: %d blocks asked, %d failed, %d from account history (no fold replayed), %d without block time, %d without rewards; target transaction record: %d compared with its own query, %d differ; header without executing: %d compared with the executed block, %d differ, %d had to execute; history block against the same block from its fold boundary: %d compared, %d differ",
+	mlog.Log.Infof("bench checkpoint query block: %d blocks asked, %d failed, %d from account history (no fold replayed), %d without block time, %d without rewards; target transaction record: %d compared with its own query, %d differ; header without executing: %d compared with the executed block, %d differ, %d had to execute; history block against the same block from its fold boundary: %d compared, %d differ",
 		q.asked, q.failed, q.fromHistory, q.noTime, q.noRewards, q.targetCompared, q.targetDiffer, q.headerCompared, q.headerDiffer, q.headerExecuted, q.foldCompared, q.foldDiffer)
-	mlog.Log.Infof("bench block query timing from account history, %d blocks, median/p90/max: total ms %s; setup ms %s; execute ms %s; compare ms %s; transactions %s; accounts compared %s; outcomes compared %s; header only ms %s; blocks answered from a fold, ms %s",
+	mlog.Log.Infof("bench checkpoint query block timing from account history, %d blocks, median/p90/max: total ms %s; setup ms %s; execute ms %s; compare ms %s; transactions %s; accounts compared %s; outcomes compared %s; header only ms %s; blocks answered from a fold, ms %s",
 		len(q.total), spread(q.total), spread(q.setup), spread(q.replay), spread(q.check), spread(q.transactions), spread(q.accounts), spread(q.outcomes), spread(q.header), spread(q.fromFold))
 	if q.lastFailure != "" || q.lastRefusal != "" {
-		mlog.Log.Infof("bench block query: last failure: %s; last reason account history declined: %s", q.lastFailure, q.lastRefusal)
+		mlog.Log.Infof("bench checkpoint query block: last failure: %s; last reason account history declined: %s", q.lastFailure, q.lastRefusal)
 	}
 }

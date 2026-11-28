@@ -2,6 +2,7 @@ package replay
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -32,6 +33,14 @@ const (
 
 var errMetadataBudget = errors.New("transaction metadata capture budget exceeded")
 
+// Which limit refused a capture. Built once: a refusal must not allocate.
+var (
+	errMetadataRecordBudget = fmt.Errorf("%w: the transaction's record limit", errMetadataBudget)
+	errMetadataBlockBudget  = fmt.Errorf("%w: the block's limit", errMetadataBudget)
+	errMetadataInnerBudget  = fmt.Errorf("%w: inner instructions over the record limit", errMetadataBudget)
+	errMetadataLogBudget    = fmt.Errorf("%w: log lines over the record limit", errMetadataBudget)
+)
+
 // Reservations are monotonic for the block, including failed captures. Workers
 // only reserve bytes; the replay owner discards the candidate after joining them.
 type metadataBudget struct {
@@ -54,8 +63,11 @@ func (budget *metadataBudget) reserve(bytes uint64) bool {
 }
 
 func (metadata *transactionMetadata) reserve(budget *metadataBudget, bytes uint64) error {
-	if metadata.charge > metadataRecordLimit || bytes > metadataRecordLimit-metadata.charge || !budget.reserve(bytes) {
-		return errMetadataBudget
+	if metadata.charge > metadataRecordLimit || bytes > metadataRecordLimit-metadata.charge {
+		return errMetadataRecordBudget
+	}
+	if !budget.reserve(bytes) {
+		return errMetadataBlockBudget
 	}
 	metadata.charge += bytes
 	return nil
@@ -99,16 +111,16 @@ func (metadata *transactionMetadata) reserveExecution(budget *metadataBudget, ex
 		// shared simulation encoder merely to tighten this optional budget.
 		if !add(256) || !add(uint64(len(instruction.Data))) || !add(uint64(len(instruction.Data))) ||
 			!add(uint64(len(instruction.Accounts))) || !add(uint64(len(instruction.Accounts))) {
-			return errMetadataBudget
+			return errMetadataInnerBudget
 		}
 	}
 	if recorder, ok := execCtx.Log.(*sealevel.LogRecorder); ok {
 		if !add(uint64(len(recorder.Logs)) * 32) {
-			return errMetadataBudget
+			return errMetadataLogBudget
 		}
 		for _, entry := range recorder.Logs {
 			if !add(uint64(len(entry))) {
-				return errMetadataBudget
+				return errMetadataLogBudget
 			}
 		}
 	}
