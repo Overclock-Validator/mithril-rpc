@@ -52,6 +52,10 @@ type CheckpointQuerier struct {
 	// answering RPC queries beside its own replay should use 1, so queries
 	// never take more than one core from it.
 	Workers int
+	// BlockWorkers is the parallelism of a whole-block query (ReplayBlock):
+	// its execution and its comparison with account history. Zero means
+	// Workers.
+	BlockWorkers int
 	// NoHints replays every block as declared (measurement and fallback).
 	NoHints bool
 	// KeepFolds, when above zero, keeps that many most recently queried
@@ -301,7 +305,7 @@ func clockTimeAt(acct *accounts.Account, slot uint64) *int64 {
 }
 
 func (q *CheckpointQuerier) attempt(ctx context.Context, slot uint64, signature solana.Signature, hints bool) (*TransactionReplay, error) {
-	run, err := q.replayFoldTo(ctx, slot, hints, &blockMetadataCapture{watch: watchSignature(signature)}, &signature)
+	run, err := q.replayFoldTo(ctx, slot, hints, &blockMetadataCapture{watch: watchSignature(signature)}, &signature, q.Workers)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +336,7 @@ type foldRun struct {
 // with capture. With execute set, that transaction of it runs in full even if
 // it is a recorded failure; with execute nil, the whole last block runs as
 // declared, without hints.
-func (q *CheckpointQuerier) replayFoldTo(ctx context.Context, slot uint64, hints bool, capture *blockMetadataCapture, execute *solana.Signature) (*foldRun, error) {
+func (q *CheckpointQuerier) replayFoldTo(ctx context.Context, slot uint64, hints bool, capture *blockMetadataCapture, execute *solana.Signature, workers int) (*foldRun, error) {
 	start := time.Now()
 	boundary, err := q.boundaryBefore(slot)
 	if err != nil {
@@ -374,7 +378,7 @@ func (q *CheckpointQuerier) replayFoldTo(ctx context.Context, slot uint64, hints
 		warming.Wait()
 	}()
 	decoded := DecodeSpooledBlocksAhead(work, q.ShredDir, slots, spooledDecodeAhead)
-	replay, err := NewCheckpointReplay(ctx, q.DB, view, q.Persisted, q.Workers)
+	replay, err := NewCheckpointReplay(ctx, q.DB, view, q.Persisted, workers)
 	if err != nil {
 		return nil, err
 	}

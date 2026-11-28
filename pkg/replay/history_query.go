@@ -216,7 +216,7 @@ type historyStart struct {
 
 // startFromHistory rebuilds the bank the folded block at slot ran on, or
 // returns errHistoryCannotAnswer (wrapped) when account history cannot.
-func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64) (*historyStart, error) {
+func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, workers int) (*historyStart, error) {
 	start := time.Now()
 	var parts HistorySetup
 	lap := func(into *time.Duration, since *time.Time) {
@@ -324,7 +324,7 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64) (
 	}
 	tail.preload(featureKeys, featureAccounts)
 	lap(&parts.Features, &mark)
-	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, q.Workers)
+	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, workers)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
 	}
@@ -341,7 +341,7 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64) (
 // to answer instead.
 func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, signature solana.Signature) (*TransactionReplay, error) {
 	start := time.Now()
-	from, err := q.startFromHistory(ctx, slot)
+	from, err := q.startFromHistory(ctx, slot, q.Workers)
 	if err != nil {
 		return nil, err
 	}

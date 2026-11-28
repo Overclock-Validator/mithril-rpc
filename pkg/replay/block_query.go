@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -260,7 +261,7 @@ func (result *BlockReplay) fill(block *b.Block, slotCtx *sealevel.SlotCtx, captu
 
 func (q *CheckpointQuerier) blockFromFold(ctx context.Context, slot uint64, hints bool) (*BlockReplay, error) {
 	capture := &blockMetadataCapture{}
-	run, err := q.replayFoldTo(ctx, slot, hints, capture, nil)
+	run, err := q.replayFoldTo(ctx, slot, hints, capture, nil, q.blockWorkers())
 	if err != nil {
 		return nil, err
 	}
@@ -271,9 +272,49 @@ func (q *CheckpointQuerier) blockFromFold(ctx context.Context, slot uint64, hint
 	return result, nil
 }
 
+// blockWorkers is the parallelism of a whole-block query.
+func (q *CheckpointQuerier) blockWorkers() int {
+	if q.BlockWorkers > 0 {
+		return q.BlockWorkers
+	}
+	return q.Workers
+}
+
+// accountsAtInParts is source.at with the keys split over workers.
+func accountsAtInParts(ctx context.Context, source *historyAccounts, slot uint64, keys []solana.PublicKey, workers int) ([]*accounts.Account, error) {
+	const smallest = 64
+	parts := min(workers, len(keys)/smallest)
+	if parts < 2 {
+		return source.at(ctx, slot, keys)
+	}
+	out := make([]*accounts.Account, len(keys))
+	errs := make([]error, parts)
+	var wg sync.WaitGroup
+	for p := 0; p < parts; p++ {
+		lo, hi := p*len(keys)/parts, (p+1)*len(keys)/parts
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := source.at(ctx, slot, keys[lo:hi])
+			if err != nil {
+				errs[p] = err
+				return
+			}
+			copy(out[lo:hi], got)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (*BlockReplay, error) {
 	start := time.Now()
-	from, err := q.startFromHistory(ctx, slot)
+	from, err := q.startFromHistory(ctx, slot, q.blockWorkers())
 	if err != nil {
 		if errors.Is(err, errHistoryCannotAnswer) {
 			// Not folded, or folded with no block, is the answer itself.
@@ -314,7 +355,7 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	if len(keys) == 0 && len(from.block.Transactions) > 0 {
 		return nil, fmt.Errorf("%w: the run of slot %d left no accounts to compare", errBlockDisagrees, slot)
 	}
-	recorded, err := from.source.at(ctx, slot, keys)
+	recorded, err := accountsAtInParts(ctx, from.source, slot, keys, q.blockWorkers())
 	if err != nil {
 		return nil, err
 	}
