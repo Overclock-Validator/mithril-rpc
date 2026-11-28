@@ -1413,6 +1413,9 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		var syscallErr sbpf.ExcSyscallError
 		if !errors.As(runErr, &syscallErr) {
 			_ = execCtx.ComputeMeter.Consume(execCtx.ComputeMeter.Remaining())
+			if !execCtx.SkipStableLogs && (errors.Is(runErr, sbpf.ExcOutOfCU) || errors.Is(runErr, cu.ErrComputeExceeded)) {
+				execCtx.vmFailure = vmFailureOutOfCompute
+			}
 		}
 	}
 
@@ -1657,12 +1660,22 @@ func mapVirtualAddressSpaceRunErr(execCtx *ExecutionCtx, err error, inputRegions
 // failed cross-program call reaches here wrapped, and reports the callee's
 // custom code, as Agave does. This chooses the reported error only: the
 // instruction fails either way.
+// vmFailureOutOfCompute is the VM's message when a program runs out of
+// compute units between syscalls.
+const vmFailureOutOfCompute = "exceeded CUs meter at BPF instruction"
+
 func normalizeProgramRunErr(err error) error {
 	if err == nil {
 		return nil
 	}
 	if _, ok := solanaErrCode(err); ok {
 		return err
+	}
+	// A syscall that could not pay for its work fails with the budget error.
+	// The VM running out between syscalls stays "failed to complete" below.
+	var syscallErr sbpf.ExcSyscallError
+	if errors.As(err, &syscallErr) && errors.Is(syscallErr.Err, cu.ErrComputeExceeded) {
+		return InstrErrComputationalBudgetExceeded
 	}
 	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
 		if IsCustomErr(cause) {

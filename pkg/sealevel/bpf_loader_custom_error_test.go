@@ -30,6 +30,8 @@ func TestWrappedCustomErrorNormalizationProof(t *testing.T) {
 		{"vm-out-of-cu", &sbpf.Exception{Detail: sbpf.ExcOutOfCU}, InstrErrProgramFailedToComplete},
 		{"compute-meter", cu.ErrComputeExceeded, InstrErrProgramFailedToComplete},
 		{"unknown-syscall", wrap(errors.New("unknown syscall failure")), InstrErrProgramFailedToComplete},
+		{"syscall-out-of-compute", wrap(cu.ErrComputeExceeded), InstrErrComputationalBudgetExceeded},
+		{"syscall-out-of-compute-wrapped", wrap(fmt.Errorf("translate: %w", cu.ErrComputeExceeded)), InstrErrComputationalBudgetExceeded},
 		{"bad-memory-access", &sbpf.Exception{Detail: sbpf.NewExcBadAccess(1, 8, false, "test")}, InstrErrProgramFailedToComplete},
 	} {
 		t.Run(test.name, func(t *testing.T) {

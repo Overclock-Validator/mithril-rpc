@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"unicode/utf8"
 
 	a "github.com/Overclock-Validator/mithril/pkg/addresses"
@@ -1321,6 +1322,9 @@ func transferInternal(execCtx *ExecutionCtx, fromAcctIdx uint64, toAcctIdx uint6
 	}
 
 	if lamports > from.Lamports() {
+		if execCtx.Log != nil && !execCtx.SkipStableLogs {
+			execCtx.Log.Log(fmt.Sprintf("Transfer: insufficient lamports %d, need %d", from.Lamports(), lamports))
+		}
 		return SystemProgErrResultWithNegativeLamports
 	}
 

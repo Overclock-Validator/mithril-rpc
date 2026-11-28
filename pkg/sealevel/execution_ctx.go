@@ -2,6 +2,7 @@ package sealevel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,10 @@ type ExecutionCtx struct {
 	// leader execution; it never changes instruction validation or CU charging.
 	SkipTimingMetrics bool
 	// SkipStableLogs avoids formatting messages when the caller discards logs.
-	SkipStableLogs           bool
+	SkipStableLogs bool
+	// vmFailure is the VM's own description of the fault that ended the
+	// program now returning, for its failure log line; empty otherwise.
+	vmFailure                string
 	Log                      Logger
 	Accounts                 accounts.Accounts
 	TransactionContext       *TransactionCtx
@@ -430,8 +434,15 @@ func (execCtx *ExecutionCtx) ExecuteInstruction() error {
 		if err == nil {
 			execCtx.Log.Log(fmt.Sprintf("Program %s success", programKey))
 		} else {
-			execCtx.Log.Log(fmt.Sprintf("Program %s failed: %s", programKey, instructionErrorLogMessage(err)))
+			message := instructionErrorLogMessage(err)
+			// A fault of the VM itself is logged in the VM's words, though
+			// the instruction's error is still "failed to complete".
+			if execCtx.vmFailure != "" && errors.Is(err, InstrErrProgramFailedToComplete) {
+				message = execCtx.vmFailure
+			}
+			execCtx.Log.Log(fmt.Sprintf("Program %s failed: %s", programKey, message))
 		}
+		execCtx.vmFailure = ""
 	}
 	switch nativeProgramStr {
 	case a.SystemProgramAddrStr:
