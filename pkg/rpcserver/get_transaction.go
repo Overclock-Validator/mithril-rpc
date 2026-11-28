@@ -67,6 +67,10 @@ type TransactionReplayer interface {
 	FindTransaction(ctx context.Context, signature solana.Signature) (*replay.TransactionReplay, error)
 	// FindStatus is the same lookup for the outcome alone.
 	FindStatus(ctx context.Context, signature solana.Signature) (*replay.TransactionStatus, error)
+	// ReplayBlock executes the folded block at a slot again; BlockHeader
+	// describes it without executing it where it can.
+	ReplayBlock(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
+	BlockHeader(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
 }
 
 // InitTransactionReplayer makes getTransaction answer by replay when the node

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
+	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/filecoin-project/go-jsonrpc"
+	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
 )
 
@@ -20,6 +23,7 @@ type GetBlockResp struct {
 	ParentSlot        uint64                       `json:"parentSlot"`
 	Rewards           []blockRewardResponse        `json:"rewards,omitzero"`
 	Transactions      []historyTransactionResponse `json:"transactions,omitzero"`
+	Signatures        []string                     `json:"signatures,omitzero"`
 }
 
 type blockRewardResponse struct {
@@ -72,6 +76,9 @@ func (rpcServer *RpcServer) GetBlock(ctx context.Context, p jsonrpc.RawParams) (
 	config, err := validateBlockConfig(params)
 	if err != nil {
 		return GetBlockResp{}, err
+	}
+	if rpcServer.transactionReplayer != nil && rpcServer.transactionHistory == nil && (config.details != "none" || rpcServer.blockHistory == nil) {
+		return rpcServer.replayedBlock(ctx, *slot, config)
 	}
 	if config.details != "none" {
 		if rpcServer.transactionHistory == nil {
@@ -224,4 +231,79 @@ func validateBlockConfig(params []json.RawMessage) (blockHistoryConfig, error) {
 		showRewards = *config.Rewards
 	}
 	return blockHistoryConfig{encoding: encoding, details: details, rewards: showRewards, maxVersion: config.MaxSupportedTransactionVersion}, nil
+}
+
+// replayedBlock answers getBlock for a folded block by reading it from the
+// node's spooled shreds and, when results or rewards are asked for,
+// executing it again (replay.CheckpointQuerier).
+func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, config blockHistoryConfig) (GetBlockResp, error) {
+	switch config.details {
+	case "full":
+		if config.encoding != "json" && config.encoding != "base64" {
+			return GetBlockResp{}, &InvalidParamsError{Message: "replayed blocks support json and base64 encoding"}
+		}
+	case "none", "signatures":
+	default:
+		return GetBlockResp{}, &InvalidParamsError{Message: "replayed blocks support full, signatures and none transactionDetails"}
+	}
+	if err := acquireHistoryResponse(ctx); err != nil {
+		return GetBlockResp{}, err
+	}
+	// Rewards and results come only from executing the block.
+	read := rpcServer.transactionReplayer.BlockHeader
+	if config.details == "full" || config.rewards {
+		read = rpcServer.transactionReplayer.ReplayBlock
+	}
+	block, err := read(ctx, slot)
+	if err != nil {
+		return GetBlockResp{}, replayedBlockRPCError(ctx, slot, err)
+	}
+	response := GetBlockResp{
+		BlockHeight:       block.BlockHeight,
+		BlockTime:         block.BlockTime,
+		Blockhash:         solana.Hash(block.Blockhash).String(),
+		PreviousBlockhash: solana.Hash(block.PreviousBlockhash).String(),
+		ParentSlot:        block.ParentSlot,
+	}
+	if config.rewards {
+		response.Rewards = make([]blockRewardResponse, len(block.Rewards))
+		for i, reward := range block.Rewards {
+			response.Rewards[i] = blockRewardResponse{BlockReward: reward, Commission: reward.Commission}
+		}
+	}
+	switch config.details {
+	case "signatures":
+		response.Signatures = make([]string, len(block.Signatures))
+		for i, signature := range block.Signatures {
+			response.Signatures[i] = signature.String()
+		}
+	case "full":
+		response.Transactions = make([]historyTransactionResponse, len(block.Records))
+		for i, record := range block.Records {
+			if err := ctx.Err(); err != nil {
+				return GetBlockResp{}, err
+			}
+			response.Transactions[i], err = encodeHistoryTransaction(record, config.encoding, config.maxVersion)
+			if err != nil {
+				return GetBlockResp{}, err
+			}
+		}
+	}
+	return response, nil
+}
+
+// replayedBlockRPCError names a skipped slot and a block the node cannot
+// replay (not folded yet, older than its folds, or its shreds gone) as the
+// standard errors; anything else stays an error of its own.
+func replayedBlockRPCError(ctx context.Context, slot uint64, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	switch {
+	case errors.Is(err, replay.ErrNoBlockAtSlot):
+		return &SlotSkippedError{Slot: slot}
+	case errors.Is(err, replay.ErrSlotNotCheckpointed), errors.Is(err, fs.ErrNotExist):
+		return &BlockNotAvailableError{Slot: slot}
+	}
+	return fmt.Errorf("replay block %d: %w", slot, err)
 }

@@ -112,7 +112,15 @@ func (rpcServer *RpcServer) GetBlockTime(ctx context.Context, p jsonrpc.RawParam
 		return nil, errors.New("RPC history is unavailable during account recovery")
 	}
 	if rpcServer.blockHistory == nil {
-		return nil, &BlockNotAvailableError{Slot: slot}
+		if rpcServer.transactionReplayer == nil {
+			return nil, &BlockNotAvailableError{Slot: slot}
+		}
+		// The folded block's clock, read from account history.
+		block, err := rpcServer.transactionReplayer.BlockHeader(ctx, slot)
+		if err != nil {
+			return nil, replayedBlockRPCError(ctx, slot, err)
+		}
+		return block.BlockTime, nil
 	}
 	record, err := rpcServer.blockHistory.Get(slot)
 	if err != nil {

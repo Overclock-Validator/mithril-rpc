@@ -11,6 +11,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/history"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -203,10 +204,19 @@ func blockhashQueueAfter(chunk *history.ChunkBank, later []history.SlotBank) ([]
 	return queue, evicted
 }
 
-// attemptHistory answers from account history, or returns
-// errHistoryCannotAnswer (wrapped) when the replay from a fold boundary has
-// to answer instead.
-func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, signature solana.Signature) (*TransactionReplay, error) {
+// historyStart is a replay standing on the bank of a folded block's parent,
+// rebuilt from account history, with the block itself decoded.
+type historyStart struct {
+	replay         *CheckpointReplay
+	block          *b.Block
+	source         *historyAccounts
+	parent, target history.SlotBank
+	parts          HistorySetup
+}
+
+// startFromHistory rebuilds the bank the folded block at slot ran on, or
+// returns errHistoryCannotAnswer (wrapped) when account history cannot.
+func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64) (*historyStart, error) {
 	start := time.Now()
 	var parts HistorySetup
 	lap := func(into *time.Duration, since *time.Time) {
@@ -323,6 +333,19 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	}
 
 	lap(&parts.Bank, &mark)
+	return &historyStart{replay: replay, block: block, source: source, parent: parent, target: target, parts: parts}, nil
+}
+
+// attemptHistory answers from account history, or returns
+// errHistoryCannotAnswer (wrapped) when the replay from a fold boundary has
+// to answer instead.
+func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, signature solana.Signature) (*TransactionReplay, error) {
+	start := time.Now()
+	from, err := q.startFromHistory(ctx, slot)
+	if err != nil {
+		return nil, err
+	}
+	replay, block, source, parent, parts := from.replay, from.block, from.source, from.parent, from.parts
 	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: parent.Slot, BlocksReplayed: 1, FromHistory: true, HistorySetup: parts}
 	result.Setup = time.Since(start)
 	replayStart := time.Now()

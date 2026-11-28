@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/replay"
+	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,6 +23,14 @@ func (f fakeTransactionReplayer) FindStatus(_ context.Context, signature solana.
 		return nil, err
 	}
 	return &replay.TransactionStatus{Slot: result.Slot, Error: result.Error}, nil
+}
+
+func (f fakeTransactionReplayer) ReplayBlock(context.Context, uint64) (*replay.BlockReplay, error) {
+	return nil, replay.ErrSlotNotCheckpointed
+}
+
+func (f fakeTransactionReplayer) BlockHeader(context.Context, uint64) (*replay.BlockReplay, error) {
+	return nil, replay.ErrSlotNotCheckpointed
 }
 
 func (f fakeTransactionReplayer) FindTransaction(_ context.Context, signature solana.Signature) (*replay.TransactionReplay, error) {
@@ -128,4 +138,106 @@ func TestSignatureStatusesAnswerThroughTheSignatureIndex(t *testing.T) {
 		requireGetBlockHistoryError(t, statusCall(t, endpoint, []solana.Signature{ok, signature}, search),
 			-32000, "Signature status unavailable")
 	}
+}
+
+type fakeBlockReplayer struct {
+	fakeTransactionReplayer
+	executed, headers int
+	block             func(slot uint64, executed bool) (*replay.BlockReplay, error)
+}
+
+func (f *fakeBlockReplayer) ReplayBlock(_ context.Context, slot uint64) (*replay.BlockReplay, error) {
+	f.executed++
+	return f.block(slot, true)
+}
+
+func (f *fakeBlockReplayer) BlockHeader(_ context.Context, slot uint64) (*replay.BlockReplay, error) {
+	f.headers++
+	return f.block(slot, false)
+}
+
+// Without stored block or transaction history, getBlock and getBlockTime
+// answer from a replay of the folded block: executed only when results or
+// rewards are asked for, a skipped slot and an unavailable block as their
+// standard errors.
+func TestGetBlockAnswersByReplay(t *testing.T) {
+	server, _, endpoint := getBlockHistoryHTTPFixture(t)
+	record, _, _ := historyResponseFixture(t, solana.MessageVersionLegacy)
+	blockTime := int64(1_700_000_123)
+	server.transactionHistory, server.blockHistory = nil, nil
+	replayer := &fakeBlockReplayer{block: func(slot uint64, executed bool) (*replay.BlockReplay, error) {
+		switch slot {
+		case 15:
+			block := &replay.BlockReplay{Slot: 15, ParentSlot: 13, BlockHeight: 9, Blockhash: [32]byte{5}, PreviousBlockhash: [32]byte{4},
+				BlockTime: &blockTime, Signatures: []solana.Signature{solana.Signature(record.FirstSignature)}}
+			if executed {
+				block.Executed = true
+				block.Records = []transactionhistory.Record{record}
+				block.Rewards = []rpc.BlockReward{{Pubkey: solana.PublicKey{7}, Lamports: 42, PostBalance: 1042, RewardType: rpc.RewardTypeFee}}
+			}
+			return block, nil
+		case 14:
+			return nil, replay.ErrNoBlockAtSlot
+		case 99:
+			return nil, replay.ErrSlotNotCheckpointed
+		}
+		return nil, errors.New("broken")
+	}}
+	server.InitTransactionReplayer(replayer)
+
+	body := getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15]`)
+	require.NotContains(t, body, "error")
+	result := historyResponseObject(t, body["result"])
+	require.JSONEq(t, "13", string(result["parentSlot"]))
+	require.JSONEq(t, "9", string(result["blockHeight"]))
+	require.JSONEq(t, "1700000123", string(result["blockTime"]))
+	require.JSONEq(t, fmt.Sprintf("%q", solana.Hash{5}), string(result["blockhash"]))
+	require.JSONEq(t, fmt.Sprintf("%q", solana.Hash{4}), string(result["previousBlockhash"]))
+	var transactions []map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(result["transactions"], &transactions))
+	require.Len(t, transactions, 1)
+	want, err := encodeHistoryTransaction(record, "json", nil)
+	require.NoError(t, err)
+	wantMeta, err := json.Marshal(want.Meta)
+	require.NoError(t, err)
+	require.JSONEq(t, string(wantMeta), string(transactions[0]["meta"]))
+	var rewards []map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(result["rewards"], &rewards))
+	require.Len(t, rewards, 1)
+	require.JSONEq(t, "42", string(rewards[0]["lamports"]))
+	require.Equal(t, 1, replayer.executed)
+	require.Equal(t, 0, replayer.headers)
+
+	// Signatures without rewards: nothing is executed.
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15,{"transactionDetails":"signatures","rewards":false}]`)
+	require.NotContains(t, body, "error")
+	result = historyResponseObject(t, body["result"])
+	require.JSONEq(t, fmt.Sprintf("[%q]", solana.Signature(record.FirstSignature)), string(result["signatures"]))
+	require.NotContains(t, result, "transactions")
+	require.NotContains(t, result, "rewards")
+	require.Equal(t, 1, replayer.executed)
+	require.Equal(t, 1, replayer.headers)
+
+	// Rewards need the block executed, even with no transaction details.
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15,{"transactionDetails":"none"}]`)
+	require.NotContains(t, body, "error")
+	require.Equal(t, 2, replayer.executed)
+
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlockTime", `[15]`)
+	require.NotContains(t, body, "error")
+	require.JSONEq(t, "1700000123", string(body["result"]))
+	require.Equal(t, 2, replayer.headers)
+
+	for slot, code := range map[int]int{14: int(rpcCodeSlotSkipped), 99: int(rpcCodeBlockNotAvailable)} {
+		for _, method := range []string{"getBlock", "getBlockTime"} {
+			body = getBlockHistoryHTTPCall(t, endpoint, method, fmt.Sprintf(`[%d]`, slot))
+			var rpcErr struct{ Code int }
+			require.NoError(t, json.Unmarshal(body["error"], &rpcErr), method)
+			require.Equal(t, code, rpcErr.Code, method)
+		}
+	}
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[16]`)
+	require.Contains(t, body, "error")
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15,{"transactionDetails":"accounts"}]`)
+	require.Contains(t, body, "error")
 }

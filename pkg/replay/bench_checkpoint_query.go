@@ -86,6 +86,13 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 		var sigLastNoRecord string
 		var statusFailed, statusDiffer, statusReplayed int
 		var statusTimes []float64
+		// MITHRIL_BENCH_CHECKPOINT_QUERY_BLOCKS=1 also asks for each target's
+		// whole block.
+		var wholeBlocks *benchBlockQueries
+		if os.Getenv("MITHRIL_BENCH_CHECKPOINT_QUERY_BLOCKS") == "1" {
+			wholeBlocks = &benchBlockQueries{}
+			defer wholeBlocks.report()
+		}
 		sysvarChecked := make(map[uint64]bool)
 		var sysvarBoundaries, sysvarDiffer int
 		defer func() {
@@ -403,6 +410,9 @@ func startBenchCheckpointQuery(ctx context.Context, db *accountsdb.AccountsDb, p
 				}
 			}
 			keptBytes = max(keptBytes, result.KeptFoldBytes)
+			if wholeBlocks != nil {
+				wholeBlocks.ask(ctx, querier, slot, result)
+			}
 			if result.FellBack {
 				fellBack++
 			}
@@ -534,4 +544,129 @@ func jsonEqual(a, b json.RawMessage) bool {
 		return false
 	}
 	return reflect.DeepEqual(left, right)
+}
+
+// benchBlockQueries asks for whole blocks and compares the answers: the
+// target transaction's record with the one its own query gave, the header
+// with the executed block, and (for a few blocks early in their fold) the
+// block replayed from account history with the same block replayed from the
+// fold boundary, whose bank hashes are compared.
+type benchBlockQueries struct {
+	asked, failed, fromHistory, noTime, noRewards int
+	targetCompared, targetDiffer                  int
+	headerCompared, headerDiffer, headerExecuted  int
+	foldCompared, foldDiffer                      int
+	transactions, accounts, outcomes              []float64
+	total, setup, replay, check, header, fromFold []float64
+	lastFailure, lastRefusal                      string
+}
+
+func (q *benchBlockQueries) ask(ctx context.Context, querier *CheckpointQuerier, slot uint64, target *TransactionReplay) {
+	ms := func(d time.Duration) float64 { return float64(d) / 1e6 }
+	q.asked++
+	block, err := querier.ReplayBlock(ctx, slot)
+	if err != nil {
+		q.failed++
+		q.lastFailure = fmt.Sprintf("slot %d: %v", slot, err)
+		return
+	}
+	if block.BlockTime == nil {
+		q.noTime++
+	}
+	if len(block.Rewards) == 0 {
+		q.noRewards++
+	}
+	if block.HistoryRefused != "" {
+		q.lastRefusal = block.HistoryRefused
+	}
+	if target.RecordErr == nil {
+		for i, signature := range block.Signatures {
+			if signature != target.Signature || i >= len(block.Records) {
+				continue
+			}
+			q.targetCompared++
+			if !reflect.DeepEqual(block.Records[i], target.Record) {
+				q.targetDiffer++
+			}
+		}
+	}
+	header, err := querier.BlockHeader(ctx, slot)
+	if err == nil {
+		q.headerCompared++
+		if header.Executed {
+			q.headerExecuted++
+		} else {
+			q.header = append(q.header, ms(header.Total))
+		}
+		sameTime := (header.BlockTime == nil) == (block.BlockTime == nil) && (header.BlockTime == nil || *header.BlockTime == *block.BlockTime)
+		if header.ParentSlot != block.ParentSlot || header.BlockHeight != block.BlockHeight || header.Blockhash != block.Blockhash ||
+			header.PreviousBlockhash != block.PreviousBlockhash || !sameTime || !reflect.DeepEqual(header.Signatures, block.Signatures) {
+			q.headerDiffer++
+		}
+	}
+	if !block.FromHistory {
+		q.fromFold = append(q.fromFold, ms(block.Total-block.Queued))
+		return
+	}
+	q.fromHistory++
+	q.total, q.setup = append(q.total, ms(block.Total-block.Queued)), append(q.setup, ms(block.Setup))
+	q.replay, q.check = append(q.replay, ms(block.Replay)), append(q.check, ms(block.Check))
+	q.transactions = append(q.transactions, float64(len(block.Records)))
+	q.accounts, q.outcomes = append(q.accounts, float64(block.AccountsChecked)), append(q.outcomes, float64(block.OutcomesChecked))
+	if target.FromHistory && q.foldCompared < 12 {
+		// The same block from the fold boundary, if it is early in its fold.
+		boundary, err := querier.boundaryBefore(slot)
+		if err != nil {
+			return
+		}
+		view, err := querier.DB.OpenCheckpointView(boundary)
+		if err != nil {
+			return
+		}
+		fold, err := view.FoldAfter()
+		if err != nil || fold == nil {
+			return
+		}
+		depth := 0
+		for _, entry := range fold.Bankhashes {
+			if entry.Slot <= slot {
+				depth++
+			}
+		}
+		if depth > 16 {
+			return
+		}
+		other := &CheckpointQuerier{DB: querier.DB, Persisted: querier.Persisted, ShredDir: querier.ShredDir, Workers: querier.Workers, NoHistory: true}
+		whole, err := other.ReplayBlock(ctx, slot)
+		if err != nil {
+			q.failed++
+			q.lastFailure = fmt.Sprintf("slot %d from its fold: %v", slot, err)
+			return
+		}
+		q.foldCompared++
+		sameTime := (whole.BlockTime == nil) == (block.BlockTime == nil) && (whole.BlockTime == nil || *whole.BlockTime == *block.BlockTime)
+		if !reflect.DeepEqual(whole.Records, block.Records) || !reflect.DeepEqual(whole.Rewards, block.Rewards) || whole.BlockHeight != block.BlockHeight ||
+			whole.PreviousBlockhash != block.PreviousBlockhash || !sameTime {
+			q.foldDiffer++
+		}
+	}
+}
+
+func (q *benchBlockQueries) report() {
+	spread := func(values []float64) string {
+		if len(values) == 0 {
+			return "none"
+		}
+		sorted := append([]float64(nil), values...)
+		sort.Float64s(sorted)
+		at := func(p float64) float64 { return sorted[min(len(sorted)-1, int(float64(len(sorted))*p))] }
+		return fmt.Sprintf("%.1f/%.1f/%.1f", at(0.5), at(0.9), at(1))
+	}
+	mlog.Log.Infof("bench block query: %d blocks asked, %d failed, %d from account history (no fold replayed), %d without block time, %d without rewards; target transaction record: %d compared with its own query, %d differ; header without executing: %d compared with the executed block, %d differ, %d had to execute; history block against the same block from its fold boundary: %d compared, %d differ",
+		q.asked, q.failed, q.fromHistory, q.noTime, q.noRewards, q.targetCompared, q.targetDiffer, q.headerCompared, q.headerDiffer, q.headerExecuted, q.foldCompared, q.foldDiffer)
+	mlog.Log.Infof("bench block query timing from account history, %d blocks, median/p90/max: total ms %s; setup ms %s; execute ms %s; compare ms %s; transactions %s; accounts compared %s; outcomes compared %s; header only ms %s; blocks answered from a fold, ms %s",
+		len(q.total), spread(q.total), spread(q.setup), spread(q.replay), spread(q.check), spread(q.transactions), spread(q.accounts), spread(q.outcomes), spread(q.header), spread(q.fromFold))
+	if q.lastFailure != "" || q.lastRefusal != "" {
+		mlog.Log.Infof("bench block query: last failure: %s; last reason account history declined: %s", q.lastFailure, q.lastRefusal)
+	}
 }

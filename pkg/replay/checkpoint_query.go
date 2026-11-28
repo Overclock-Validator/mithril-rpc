@@ -13,6 +13,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
@@ -280,16 +281,58 @@ func (result *TransactionReplay) stamp(slotCtx *sealevel.SlotCtx) {
 		return
 	}
 	acct, err := slotCtx.GetAccountShared(sealevel.SysvarClockAddr)
-	if err != nil || acct == nil {
+	if err != nil {
 		return
 	}
-	var clock sealevel.SysvarClock
-	if clock.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)) == nil && clock.Slot == result.Slot {
-		result.BlockTime = &clock.UnixTimestamp
+	result.BlockTime = clockTimeAt(acct, result.Slot)
+}
+
+// clockTimeAt returns the time in a Clock sysvar account, if it is the clock
+// of slot.
+func clockTimeAt(acct *accounts.Account, slot uint64) *int64 {
+	if acct == nil {
+		return nil
 	}
+	var clock sealevel.SysvarClock
+	if clock.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)) != nil || clock.Slot != slot {
+		return nil
+	}
+	return &clock.UnixTimestamp
 }
 
 func (q *CheckpointQuerier) attempt(ctx context.Context, slot uint64, signature solana.Signature, hints bool) (*TransactionReplay, error) {
+	run, err := q.replayFoldTo(ctx, slot, hints, &blockMetadataCapture{watch: watchSignature(signature)}, &signature)
+	if err != nil {
+		return nil, err
+	}
+	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: run.boundary, BlocksReplayed: run.blocks}
+	if err := result.take(run.capture); err != nil {
+		return nil, fmt.Errorf("slot %d: %w", slot, err)
+	}
+	result.stamp(run.slotCtx)
+	result.Setup, result.Replay, result.UsedHints = run.setup, run.replay, run.usedHints
+	return result, nil
+}
+
+// foldRun is a replay from a fold boundary up to and including one block.
+type foldRun struct {
+	boundary      uint64
+	blocks        int
+	usedHints     bool
+	setup, replay time.Duration
+	// block and slotCtx are the last block and the bank it left; capture is
+	// what was captured in it.
+	block   *b.Block
+	slotCtx *sealevel.SlotCtx
+	capture *blockMetadataCapture
+}
+
+// replayFoldTo replays from the fold boundary before slot up to the block at
+// slot, comparing every bank hash with the recorded one. The last block runs
+// with capture. With execute set, that transaction of it runs in full even if
+// it is a recorded failure; with execute nil, the whole last block runs as
+// declared, without hints.
+func (q *CheckpointQuerier) replayFoldTo(ctx context.Context, slot uint64, hints bool, capture *blockMetadataCapture, execute *solana.Signature) (*foldRun, error) {
 	start := time.Now()
 	boundary, err := q.boundaryBefore(slot)
 	if err != nil {
@@ -343,8 +386,8 @@ func (q *CheckpointQuerier) attempt(ctx context.Context, slot uint64, signature 
 			replay.tail.warm(work, fold.Keys, queryWarmChunk, queryWarmWorkers)
 		}()
 	}
-	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: boundary}
-	result.Setup = time.Since(start)
+	run := &foldRun{boundary: boundary, capture: capture}
+	run.setup = time.Since(start)
 
 	replayStart := time.Now()
 	for i, blockSlot := range slots {
@@ -358,31 +401,27 @@ func (q *CheckpointQuerier) attempt(ctx context.Context, slot uint64, signature 
 		if next.Err != nil {
 			return nil, next.Err
 		}
-		var capture *blockMetadataCapture
-		var execute *solana.Signature
+		var blockCapture *blockMetadataCapture
+		var blockExecute *solana.Signature
 		if blockSlot == slot {
-			capture = &blockMetadataCapture{watch: watchSignature(signature)}
-			execute = &signature
+			blockCapture, blockExecute = capture, execute
+			if execute == nil {
+				replay.UseHints(false)
+			}
 		}
-		slotCtx, err := replay.next(next.Block, capture, execute)
+		slotCtx, err := replay.next(next.Block, blockCapture, blockExecute)
 		if err != nil {
 			return nil, err
 		}
-		result.BlocksReplayed++
+		run.blocks++
 		if !bytes.Equal(slotCtx.FinalBankhash, recorded[i][:]) {
 			return nil, fmt.Errorf("slot %d: %w", blockSlot, errBankHashDiffers)
 		}
-		if capture == nil {
-			continue
-		}
-		if err := result.take(capture); err != nil {
-			return nil, fmt.Errorf("slot %d: %w", slot, err)
-		}
-		result.stamp(slotCtx)
+		run.block, run.slotCtx = next.Block, slotCtx
 	}
-	result.Replay = time.Since(replayStart)
-	result.UsedHints = replay.HintedBlocks > 0
-	return result, nil
+	run.replay = time.Since(replayStart)
+	run.usedHints = replay.HintedBlocks > 0
+	return run, nil
 }
 
 const (

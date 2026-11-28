@@ -1,0 +1,343 @@
+package replay
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/Overclock-Validator/mithril/pkg/accounts"
+	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/history"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
+	"github.com/Overclock-Validator/mithril/pkg/turbine"
+	"github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
+)
+
+// A query for a whole folded block, answered by executing it again.
+//
+// The block is read from this node's spooled shreds. Its header (height,
+// hashes, parent, time and signatures) comes from account history's bank
+// records and the clock, with nothing executed. Its transactions' results
+// and its rewards come from running the block on the bank account history
+// rebuilds for its parent (history_query.go), every transaction in full.
+//
+// That bank has no running account hash, so the run has no bank hash to
+// compare. It is checked against what the node recorded instead: every
+// account the run wrote must be byte for byte what account history holds as
+// of the block, and every transaction must fail or succeed as its stored
+// hint says. A block account history cannot serve, or a run that does not
+// match, is answered by the replay from a fold boundary, whose bank hashes
+// are compared.
+
+// BlockReplay is a folded block, as read and (when Executed) replayed.
+type BlockReplay struct {
+	Slot, ParentSlot, BlockHeight uint64
+	Blockhash, PreviousBlockhash  [32]byte
+	// BlockTime is the block's clock; nil when it could not be read.
+	BlockTime  *int64
+	Signatures []solana.Signature
+
+	// Executed is set when the block was run; Rewards and Records are filled
+	// only then. Records are in block order, one per transaction.
+	Executed bool
+	Rewards  []rpc.BlockReward
+	Records  []transactionhistory.Record
+
+	// FromHistory is set when no fold was replayed; HistoryRefused says why
+	// account history could not answer when it was asked first.
+	FromHistory    bool
+	HistoryRefused string
+	BlocksReplayed int
+	// AccountsChecked and OutcomesChecked count what a run from account
+	// history was compared with: accounts it wrote, and stored outcomes.
+	AccountsChecked, OutcomesChecked int
+	// Queued is the wait behind earlier queries; Setup building the bank;
+	// Replay running the block (and the fold before it); Check the
+	// comparison with the recorded state.
+	Queued, Setup, Replay, Check, Total time.Duration
+}
+
+var errBlockDisagrees = errors.New("a block replayed from account history did not match the recorded state")
+
+func (q *CheckpointQuerier) ready() error {
+	if q == nil || q.DB == nil || q.Persisted == nil || q.ShredDir == "" || q.Workers < 1 {
+		return errors.New("checkpoint query needs a store, the node's persisted state, a shred directory and workers")
+	}
+	return nil
+}
+
+// folded reports whether the node folded a block at slot: nil when it did,
+// ErrNoBlockAtSlot when the folds cover the slot and hold no block there,
+// and ErrSlotNotCheckpointed when no fold this node keeps covers it.
+func (q *CheckpointQuerier) folded(slot uint64) error {
+	boundary, err := q.boundaryBefore(slot)
+	if err != nil {
+		return err
+	}
+	view, err := q.DB.OpenCheckpointView(boundary)
+	if err != nil {
+		return err
+	}
+	fold, err := view.FoldAfter()
+	if err != nil {
+		return err
+	}
+	if fold == nil || fold.ThroughSlot < slot {
+		return ErrSlotNotCheckpointed
+	}
+	for _, block := range fold.Bankhashes {
+		if block.Slot == slot {
+			return nil
+		}
+	}
+	return ErrNoBlockAtSlot
+}
+
+func blockSignatures(block *b.Block) []solana.Signature {
+	out := make([]solana.Signature, 0, len(block.Transactions))
+	for _, tx := range block.Transactions {
+		if tx != nil && len(tx.Signatures) > 0 {
+			out = append(out, tx.Signatures[0])
+		}
+	}
+	return out
+}
+
+// BlockHeader returns the folded block at slot without executing it: no
+// rewards and no transaction results. A block account history cannot
+// describe is replayed instead (the result then has Executed set).
+func (q *CheckpointQuerier) BlockHeader(ctx context.Context, slot uint64) (*BlockReplay, error) {
+	if err := q.ready(); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	result, err := q.headerFromHistory(ctx, slot)
+	if err == nil {
+		result.Total = time.Since(start)
+		return result, nil
+	}
+	if !errors.Is(err, errHistoryCannotAnswer) || ctx.Err() != nil {
+		return nil, err
+	}
+	return q.ReplayBlock(ctx, slot)
+}
+
+func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) (*BlockReplay, error) {
+	store := q.DB.History()
+	if store == nil {
+		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
+	}
+	// The durable store first, then history: see historyAccounts.
+	boundaries, err := q.DB.CheckpointBoundaries()
+	if err != nil {
+		return nil, err
+	}
+	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
+		return nil, ErrSlotNotCheckpointed
+	}
+	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
+	if err != nil {
+		return nil, err
+	}
+	target, err := store.BankAt(slot)
+	if errors.Is(err, history.ErrNoBank) {
+		if err := q.folded(slot); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: no bank record for slot %d", errHistoryCannotAnswer, slot)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if target.Parent == 0 || target.Parent >= slot {
+		return nil, fmt.Errorf("%w: bank record of slot %d names no parent", errHistoryCannotAnswer, slot)
+	}
+	parent, err := store.BankAt(target.Parent)
+	if err != nil {
+		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
+	}
+	packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(slot)))
+	if err != nil {
+		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
+	}
+	block, err := turbine.BlockFromSpooledPackets(slot, packets)
+	if err != nil {
+		return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
+	}
+	if block.Blockhash != target.Blockhash {
+		return nil, fmt.Errorf("%w: the spooled block at slot %d is not the folded one", errHistoryCannotAnswer, slot)
+	}
+	source := &historyAccounts{store: store, view: view}
+	clock, err := source.at(ctx, slot, []solana.PublicKey{sealevel.SysvarClockAddr})
+	if err != nil {
+		return nil, err
+	}
+	return &BlockReplay{
+		Slot: slot, ParentSlot: target.Parent, BlockHeight: target.BlockHeight,
+		Blockhash: target.Blockhash, PreviousBlockhash: parent.Blockhash,
+		BlockTime: clockTimeAt(clock[0], slot), Signatures: blockSignatures(block), FromHistory: true,
+	}, nil
+}
+
+// ReplayBlock executes the folded block at slot again and returns what every
+// transaction of it did, with the block's rewards.
+func (q *CheckpointQuerier) ReplayBlock(ctx context.Context, slot uint64) (*BlockReplay, error) {
+	if err := q.ready(); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	q.turnOnce.Do(func() { q.turn = make(chan struct{}, 1) })
+	select {
+	case q.turn <- struct{}{}:
+		defer func() { <-q.turn }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	queued := time.Since(start)
+	if store := q.DB.History(); store != nil && storedHints.store.Load() != store {
+		UseStoredReplayHints(store)
+	}
+	refused := ""
+	if !q.NoHistory {
+		result, err := q.blockFromHistory(ctx, slot)
+		if err == nil {
+			result.Queued, result.Total = queued, time.Since(start)
+			return result, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, ErrNoBlockAtSlot) || errors.Is(err, ErrSlotNotCheckpointed) {
+			return nil, err
+		}
+		q.historyDeclined.Add(1)
+		if !errors.Is(err, errHistoryCannotAnswer) {
+			q.historyDisagreed.Add(1)
+			q.lastHistoryDisagreement.Store(fmt.Sprintf("block %d: %v", slot, err))
+		}
+		q.lastHistoryRefusal.Store(err.Error())
+		refused = err.Error()
+	}
+	result, err := q.blockFromFold(ctx, slot, !q.NoHints)
+	if err != nil && !q.NoHints && ctx.Err() == nil && (errors.Is(err, ErrReplayHintsDisagree) || errors.Is(err, errBankHashDiffers)) {
+		result, err = q.blockFromFold(ctx, slot, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	result.HistoryRefused = refused
+	result.Queued, result.Total = queued, time.Since(start)
+	return result, nil
+}
+
+// fill copies an executed block and its capture into the result.
+func (result *BlockReplay) fill(block *b.Block, slotCtx *sealevel.SlotCtx, capture *blockMetadataCapture) error {
+	if capture.Err != nil {
+		return fmt.Errorf("capture the block: %w", capture.Err)
+	}
+	if capture.Record == nil || len(capture.Record.Transactions) != len(block.Transactions) {
+		return errors.New("the block's capture is incomplete")
+	}
+	result.Slot, result.ParentSlot, result.BlockHeight = block.Slot, block.ParentSlot, block.BlockHeight
+	result.Blockhash, result.PreviousBlockhash = block.Blockhash, block.LastBlockhash
+	result.Signatures = blockSignatures(block)
+	result.Rewards = append([]rpc.BlockReward(nil), block.Rewards...)
+	result.Records = make([]transactionhistory.Record, len(capture.Record.Transactions))
+	for i, tx := range capture.Record.Transactions {
+		record, err := tx.historyRecord()
+		if err != nil {
+			return fmt.Errorf("transaction %d: %w", i, err)
+		}
+		result.Records[i] = record
+	}
+	if acct, err := slotCtx.GetAccountShared(sealevel.SysvarClockAddr); err == nil {
+		result.BlockTime = clockTimeAt(acct, block.Slot)
+	}
+	result.Executed = true
+	return nil
+}
+
+func (q *CheckpointQuerier) blockFromFold(ctx context.Context, slot uint64, hints bool) (*BlockReplay, error) {
+	capture := &blockMetadataCapture{}
+	run, err := q.replayFoldTo(ctx, slot, hints, capture, nil)
+	if err != nil {
+		return nil, err
+	}
+	result := &BlockReplay{BlocksReplayed: run.blocks, Setup: run.setup, Replay: run.replay}
+	if err := result.fill(run.block, run.slotCtx, capture); err != nil {
+		return nil, fmt.Errorf("slot %d: %w", slot, err)
+	}
+	return result, nil
+}
+
+func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (*BlockReplay, error) {
+	start := time.Now()
+	from, err := q.startFromHistory(ctx, slot)
+	if err != nil {
+		if errors.Is(err, errHistoryCannotAnswer) {
+			// Not folded, or folded with no block, is the answer itself.
+			if exists := q.folded(slot); exists != nil {
+				return nil, exists
+			}
+		}
+		return nil, err
+	}
+	result := &BlockReplay{FromHistory: true, BlocksReplayed: 1, Setup: time.Since(start)}
+	replayStart := time.Now()
+	capture := &blockMetadataCapture{}
+	slotCtx, err := from.replay.next(from.block, capture, nil)
+	if err != nil {
+		return nil, err
+	}
+	if from.block.BlockHeight != from.target.BlockHeight {
+		return nil, fmt.Errorf("%w: block height %d, recorded %d", errBlockDisagrees, from.block.BlockHeight, from.target.BlockHeight)
+	}
+	if err := result.fill(from.block, slotCtx, capture); err != nil {
+		return nil, fmt.Errorf("slot %d: %w", slot, err)
+	}
+	result.Replay = time.Since(replayStart)
+
+	checkStart := time.Now()
+	// Every account the run wrote, against account history as of the block.
+	var keys []solana.PublicKey
+	var wrote []*accounts.Account
+	from.replay.tail.overlay.RangeVersions(func(at uint64, acct *accounts.Account) {
+		if at == slot && acct != nil {
+			keys = append(keys, acct.Key)
+			wrote = append(wrote, acct)
+		}
+	})
+	if len(keys) == 0 && len(from.block.Transactions) > 0 {
+		return nil, fmt.Errorf("%w: the run of slot %d left no accounts to compare", errBlockDisagrees, slot)
+	}
+	recorded, err := from.source.at(ctx, slot, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i, key := range keys {
+		if !sameAccountState(wrote[i], recorded[i]) {
+			return nil, fmt.Errorf("%w: %s at slot %d", errBlockDisagrees, key, slot)
+		}
+	}
+	result.AccountsChecked = len(keys)
+	// Every transaction, against the outcome the node stored for it.
+	if encoded := storedHints.encodedFor(slot); encoded != nil {
+		blockhash, hints, err := DecodeReplayHints(encoded)
+		if err == nil && blockhash == from.block.Blockhash && len(hints) == len(result.Records) {
+			for i, hint := range hints {
+				if !hint.Present {
+					continue
+				}
+				recordErr := capture.Record.Transactions[i].Error
+				failed := len(recordErr) > 0 && string(recordErr) != "null"
+				if failed != hint.Failed {
+					return nil, fmt.Errorf("%w: transaction %d of slot %d failed=%t, recorded %t", errBlockDisagrees, i, slot, failed, hint.Failed)
+				}
+				result.OutcomesChecked++
+			}
+		}
+	}
+	result.Check = time.Since(checkStart)
+	return result, nil
+}
