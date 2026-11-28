@@ -54,7 +54,7 @@ func TestGetTransactionAnswersByReplay(t *testing.T) {
 	server.InitTransactionReplayer(fakeTransactionReplayer(func(signature solana.Signature) (*replay.TransactionReplay, error) {
 		switch signature {
 		case known:
-			return &replay.TransactionReplay{Slot: 77, Signature: signature, Record: record, BlockTime: &blockTime}, nil
+			return &replay.TransactionReplay{Slot: 77, Signature: signature, Record: record, BlockTime: &blockTime, LogMessages: []string{"Program log: replayed"}}, nil
 		case broken:
 			return nil, replay.ErrSignatureIndexIncomplete
 		}
@@ -68,6 +68,8 @@ func TestGetTransactionAnswersByReplay(t *testing.T) {
 	require.JSONEq(t, "1700000123", string(result["blockTime"]))
 	want, err := encodeHistoryTransaction(record, "json", nil)
 	require.NoError(t, err)
+	// The stored record form has no logs; a replay supplies them.
+	want.Meta.LogMessages = []string{"Program log: replayed"}
 	wantMeta, err := json.Marshal(want.Meta)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantMeta), string(result["meta"]))
@@ -177,6 +179,7 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 			if executed {
 				block.Executed = true
 				block.Records = []transactionhistory.Record{record}
+				block.Logs = [][]string{{"Program log: replayed block"}}
 				block.Rewards = []rpc.BlockReward{{Pubkey: solana.PublicKey{7}, Lamports: 42, PostBalance: 1042, RewardType: rpc.RewardTypeFee}}
 			}
 			return block, nil
@@ -202,6 +205,7 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 	require.Len(t, transactions, 1)
 	want, err := encodeHistoryTransaction(record, "json", nil)
 	require.NoError(t, err)
+	want.Meta.LogMessages = []string{"Program log: replayed block"}
 	wantMeta, err := json.Marshal(want.Meta)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantMeta), string(transactions[0]["meta"]))

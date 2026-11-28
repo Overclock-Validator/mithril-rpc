@@ -106,6 +106,10 @@ func (server *RpcServer) replayedTransaction(ctx context.Context, signature sola
 	if err != nil {
 		return nil, err
 	}
+	// A replay has the logs the stored record form leaves out.
+	if result.LogMessages != nil {
+		transaction.Meta.LogMessages = result.LogMessages
+	}
 	return &GetTransactionResp{historyTransactionResponse: transaction, Slot: result.Slot, BlockTime: result.BlockTime}, nil
 }
 

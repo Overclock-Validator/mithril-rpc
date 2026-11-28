@@ -49,6 +49,9 @@ type BlockReplay struct {
 	Executed bool
 	Rewards  []rpc.BlockReward
 	Records  []transactionhistory.Record
+	// Logs holds each transaction's log messages, in block order. The stored
+	// record form has no logs; a replay has them.
+	Logs [][]string
 
 	// FromHistory is set when no fold was replayed; HistoryRefused says why
 	// account history could not answer when it was asked first.
@@ -256,12 +259,13 @@ func (result *BlockReplay) fill(block *b.Block, slotCtx *sealevel.SlotCtx, captu
 	result.Signatures = blockSignatures(block)
 	result.Rewards = append([]rpc.BlockReward(nil), block.Rewards...)
 	result.Records = make([]transactionhistory.Record, len(capture.Record.Transactions))
+	result.Logs = make([][]string, len(capture.Record.Transactions))
 	for i, tx := range capture.Record.Transactions {
 		record, err := tx.historyRecord()
 		if err != nil {
 			return fmt.Errorf("transaction %d: %w", i, err)
 		}
-		result.Records[i] = record
+		result.Records[i], result.Logs[i] = record, tx.LogMessages
 	}
 	if acct, err := slotCtx.GetAccountShared(sealevel.SysvarClockAddr); err == nil {
 		result.BlockTime = clockTimeAt(acct, block.Slot)
