@@ -317,10 +317,11 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 			if err != nil {
 				return GetBlockResp{}, err
 			}
-			// A replay has the logs the stored record form leaves out.
-			if i < len(block.Logs) && block.Logs[i] != nil {
-				response.Transactions[i].Meta.LogMessages = block.Logs[i]
+			var logs []string
+			if i < len(block.Logs) {
+				logs = block.Logs[i]
 			}
+			finishReplayedTransaction(&response.Transactions[i], logs)
 		}
 	}
 	return response, nil

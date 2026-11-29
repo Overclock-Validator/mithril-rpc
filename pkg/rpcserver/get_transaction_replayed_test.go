@@ -101,7 +101,7 @@ func TestGetTransactionAnswersByReplay(t *testing.T) {
 	want, err := encodeHistoryTransaction(record, "json", nil)
 	require.NoError(t, err)
 	// The stored record form has no logs; a replay supplies them.
-	want.Meta.LogMessages = []string{"Program log: replayed"}
+	finishReplayedTransaction(&want, []string{"Program log: replayed"})
 	wantMeta, err := json.Marshal(want.Meta)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantMeta), string(result["meta"]))
@@ -253,7 +253,7 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 	require.Len(t, transactions, 1)
 	want, err := encodeHistoryTransaction(record, "json", nil)
 	require.NoError(t, err)
-	want.Meta.LogMessages = []string{"Program log: replayed block"}
+	finishReplayedTransaction(&want, []string{"Program log: replayed block"})
 	wantMeta, err := json.Marshal(want.Meta)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantMeta), string(transactions[0]["meta"]))

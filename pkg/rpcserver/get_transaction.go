@@ -144,10 +144,7 @@ func (server *RpcServer) replayedTransaction(ctx context.Context, signature sola
 	if err != nil {
 		return nil, err
 	}
-	// A replay has the logs the stored record form leaves out.
-	if result.LogMessages != nil {
-		transaction.Meta.LogMessages = result.LogMessages
-	}
+	finishReplayedTransaction(&transaction, result.LogMessages)
 	return &GetTransactionResp{historyTransactionResponse: transaction, Slot: result.Slot, BlockTime: result.BlockTime}, nil
 }
 
@@ -326,4 +323,26 @@ func (*transactionHistoryNotAvailableError) FromJSONRPCError(rpcErr jsonrpc.JSON
 		return fmt.Errorf("unexpected code %d for unavailable transaction history", rpcErr.Code)
 	}
 	return nil
+}
+
+// finishReplayedTransaction completes the response form of a transaction
+// that was executed again, where it differs from a stored record's: the
+// replay has the logs the record leaves out; a transaction carries no
+// rewards of its own, which ledger answers give as an empty list; and a
+// token balance of zero has a null uiAmount there, since the ledger's stored
+// form does not tell a zero from an absent one.
+func finishReplayedTransaction(transaction *historyTransactionResponse, logs []string) {
+	if logs != nil {
+		transaction.Meta.LogMessages = logs
+	}
+	if transaction.Meta.Rewards == nil {
+		transaction.Meta.Rewards = []json.RawMessage{}
+	}
+	for _, balances := range [][]TokenBalancePayload{transaction.Meta.PreTokenBalances, transaction.Meta.PostTokenBalances} {
+		for i := range balances {
+			if amount := balances[i].UiTokenAmount.UiAmount; amount != nil && *amount == 0 {
+				balances[i].UiTokenAmount.UiAmount = nil
+			}
+		}
+	}
 }

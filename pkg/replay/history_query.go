@@ -583,7 +583,14 @@ func (q *CheckpointQuerier) coneFromHistory(ctx context.Context, from *historySt
 	if err := result.take(capture); err != nil {
 		return nil, err
 	}
-	result.stamp(slotCtx)
+	// The block's time is in the Clock the whole block left. A cone run
+	// stops before the block's end, where its clock still holds the parent's
+	// time under this slot's number, so the recorded clock is read instead.
+	if clock, err := source.at(ctx, slot, []solana.PublicKey{sealevel.SysvarClockAddr}); err != nil {
+		return nil, err
+	} else if result.BlockTime = clockTimeAt(clock[0], slot); result.BlockTime == nil {
+		result.stamp(slotCtx)
+	}
 	result.Replay = time.Since(replayStart)
 	result.UsedHints, result.FromCone = true, true
 	result.BlockTransactions, result.ConeExecuted, result.ConeSkipped = len(block.Transactions), cone.executed, cone.skipped

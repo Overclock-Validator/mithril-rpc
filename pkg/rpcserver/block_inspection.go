@@ -178,9 +178,7 @@ func (server *RpcServer) ReplayBlockTransaction(ctx context.Context, p jsonrpc.R
 	if err != nil {
 		return nil, err
 	}
-	if result.LogMessages != nil {
-		transaction.Meta.LogMessages = result.LogMessages
-	}
+	finishReplayedTransaction(&transaction, result.LogMessages)
 	resp := &ReplayBlockTransactionResp{historyTransactionResponse: transaction, Slot: result.Slot, Index: result.Index, BlockTime: result.BlockTime,
 		Cone: orEmpty(result.Cone), BlockTransactions: result.BlockTransactions, Accounts: make([]ReplayedAccountPayload, len(result.PostAccounts))}
 	for i, acct := range result.PostAccounts {
