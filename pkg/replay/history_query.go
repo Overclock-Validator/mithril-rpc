@@ -247,19 +247,22 @@ func (q *CheckpointQuerier) historySource(slot uint64) (*historyAccounts, error)
 // newestView returns a view of the durable store at its newest fold boundary,
 // nil when nothing is folded. Opening one reads the boundary's manifest and
 // takes two index snapshots, and every query answered from account history
-// needs one, so the view is kept until the store's committed state changes
-// (a fold, a rewind): thousands of cheap queries a second, each opening its
-// own, took time from the node's replay. A view is safe to share.
+// needs one, so the view is kept and shared: thousands of cheap queries a
+// second, each opening its own, took time from the node's replay. A view is
+// safe to share and follows later folds by itself; it is opened again once
+// the store's committed state has changed (a fold, a rewind, a recovery) or
+// it is no longer at the fold watermark, which is what makes the newest
+// folded slots readable. Callers that arrive together open it once.
 func (q *CheckpointQuerier) newestView() (*accountsdb.CheckpointView, error) {
+	q.newestMu.Lock()
+	defer q.newestMu.Unlock()
 	version, stable := q.DB.CommittedAccountVersion()
-	if stable {
-		q.newestMu.Lock()
-		kept, at := q.newest, q.newestVersion
-		q.newestMu.Unlock()
-		// The fold watermark is checked as well: a view behind it would
-		// refuse the newest folded slots.
-		if kept != nil && at == version && kept.ThroughSlot() >= q.DB.DurableThrough() {
-			return kept, nil
+	if q.newest != nil && q.newest.ThroughSlot() == q.DB.DurableThrough() {
+		// While a change is being written the version is one past the state
+		// the view was opened on, and the watermark has not moved yet: the
+		// view is still the newest boundary's.
+		if (stable && version == q.newestVersion) || (!stable && version == q.newestVersion+1) {
+			return q.newest, nil
 		}
 	}
 	boundaries, err := q.DB.CheckpointBoundaries()
@@ -273,9 +276,7 @@ func (q *CheckpointQuerier) newestView() (*accountsdb.CheckpointView, error) {
 	// Kept only if the state did not change while it was opened; otherwise
 	// the next query opens its own.
 	if after, still := q.DB.CommittedAccountVersion(); stable && still && after == version {
-		q.newestMu.Lock()
 		q.newest, q.newestVersion = view, version
-		q.newestMu.Unlock()
 	}
 	return view, nil
 }
