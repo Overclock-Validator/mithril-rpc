@@ -9,6 +9,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/filecoin-project/go-jsonrpc"
@@ -52,14 +53,17 @@ func (server *RpcServer) GetSignatureStatuses(ctx context.Context, p jsonrpc.Raw
 	if err != nil {
 		return GetSignatureStatusesResp{}, err
 	}
-	// Signature outcomes are kept from the wallet level up, and set before
-	// the server starts: without them this method can answer nothing, with
-	// or without a history search, so it says which setting is missing
-	// rather than "unavailable". Account history alone cannot stand in: it
-	// knows folded blocks only, and would call a transaction that landed a
-	// few seconds ago unknown.
 	if server.resultCache == nil {
-		return GetSignatureStatusesResp{}, &methodNotServedError{method: "getSignatureStatuses", level: "wallet"}
+		// Signature outcomes are kept in memory from the wallet level up.
+		// Below it, a node with account history still knows two things: the
+		// finalized blocks it has not folded yet, through the bank views,
+		// and the folded ones, through history's signature index (searched
+		// only when asked, as the ledger is elsewhere). A transaction that
+		// is processed but not finalized yet is not known here.
+		if server.transactionReplayer == nil || server.transactionHistory != nil {
+			return GetSignatureStatusesResp{}, &methodNotServedError{method: "getSignatureStatuses", level: "wallet"}
+		}
+		return server.signatureStatusesByReplay(ctx, signatures, history)
 	}
 	if history && server.transactionHistory == nil && server.transactionReplayer == nil {
 		return GetSignatureStatusesResp{}, &transactionHistoryNotAvailableError{}
@@ -407,4 +411,61 @@ func (server *RpcServer) fillIndexedStatuses(ctx context.Context, signatures []s
 		view.Results[i] = txstatus.CachedResult{Slot: status.Slot, Found: true, Finalized: true, Error: status.Error}
 	}
 	return nil
+}
+
+// signatureStatusesByReplay answers getSignatureStatuses on a node that
+// keeps no outcomes in memory: from the unfolded finalized tail, and with
+// searchTransactionHistory from account history. A signature neither can
+// rule out fails the call: null would say the transaction does not exist.
+func (server *RpcServer) signatureStatusesByReplay(ctx context.Context, signatures []solana.Signature, history bool) (GetSignatureStatusesResp, error) {
+	if err := acquireQueryResponse(ctx); err != nil {
+		return GetSignatureStatusesResp{}, &signatureStatusUnavailableError{}
+	}
+	results := make([]txstatus.CachedResult, len(signatures))
+	contextSlot, known, err := server.tailStatuses(ctx, signatures, results)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return GetSignatureStatusesResp{}, ctxErr
+		}
+		mlog.Log.Debugf("getSignatureStatuses: unfolded tail: %v", err)
+		return GetSignatureStatusesResp{}, &signatureStatusUnavailableError{}
+	}
+	if !known {
+		// No finalized bank published yet: the newest folded slot stands in
+		// as the slot the answer is for.
+		contextSlot = server.acctsDb.DurableThrough()
+	}
+	if history {
+		for i, signature := range signatures {
+			if results[i].Found {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return GetSignatureStatusesResp{}, err
+			}
+			status, err := server.transactionReplayer.FindStatus(ctx, signature)
+			if err != nil {
+				mlog.Log.Debugf("getSignatureStatuses: account history: %v", err)
+				return GetSignatureStatusesResp{}, &signatureStatusUnavailableError{}
+			}
+			if status != nil {
+				results[i] = txstatus.CachedResult{Slot: status.Slot, Found: true, Finalized: true, Error: status.Error}
+			}
+		}
+	}
+	response := GetSignatureStatusesResp{Context: GetBalanceRespContext{APIVersion: apiVersion(), Slot: contextSlot},
+		Value: make([]*SignatureStatusValue, len(signatures))}
+	for i, result := range results {
+		if !result.Found {
+			continue
+		}
+		value := &SignatureStatusValue{Slot: result.Slot, Err: json.RawMessage("null"),
+			Status: map[string]json.RawMessage{"Ok": json.RawMessage("null")}, ConfirmationStatus: "finalized"}
+		if len(result.Error) > 0 {
+			value.Err = result.Error
+			value.Status = map[string]json.RawMessage{"Err": result.Error}
+		}
+		response.Value[i] = value
+	}
+	return response, nil
 }

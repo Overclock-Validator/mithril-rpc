@@ -352,7 +352,7 @@ func (q *CheckpointQuerier) blockWorkers() int {
 }
 
 // accountsAtInParts is source.at with the keys split over workers.
-func accountsAtInParts(ctx context.Context, source *historyAccounts, slot uint64, keys []solana.PublicKey, workers int) ([]*accounts.Account, error) {
+func accountsAtInParts(ctx context.Context, source slotAccounts, slot uint64, keys []solana.PublicKey, workers int) ([]*accounts.Account, error) {
 	const smallest = 64
 	parts := min(workers, len(keys)/smallest)
 	if parts < 2 {
@@ -395,6 +395,12 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 		}
 		return nil, err
 	}
+	return q.blockFromStart(ctx, from, slot, start)
+}
+
+// blockFromStart executes from's block on its bank and checks every account
+// the run wrote against the state recorded for the slot.
+func (q *CheckpointQuerier) blockFromStart(ctx context.Context, from *historyStart, slot uint64, start time.Time) (*BlockReplay, error) {
 	result := &BlockReplay{FromHistory: true, BlocksReplayed: 1, Setup: time.Since(start)}
 	replayStart := time.Now()
 	capture := &blockMetadataCapture{}
@@ -425,28 +431,11 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	result.SingleReads, result.SingleCalls = time.Duration(tail.singleNanos.Load()), int(tail.singleCalls.Load())
 
 	checkStart := time.Now()
-	// Every account the run wrote, against account history as of the block.
-	var keys []solana.PublicKey
-	var wrote []*accounts.Account
-	from.replay.tail.overlay.RangeVersions(func(at uint64, acct *accounts.Account) {
-		if at == slot && acct != nil {
-			keys = append(keys, acct.Key)
-			wrote = append(wrote, acct)
-		}
-	})
-	if len(keys) == 0 && len(from.block.Transactions) > 0 {
-		return nil, fmt.Errorf("%w: the run of slot %d left no accounts to compare", errBlockDisagrees, slot)
-	}
-	recorded, err := accountsAtInParts(ctx, from.source, slot, keys, q.blockWorkers())
+	checked, err := q.checkWrites(ctx, from, slot)
 	if err != nil {
 		return nil, err
 	}
-	for i, key := range keys {
-		if !sameAccountState(wrote[i], recorded[i]) {
-			return nil, fmt.Errorf("%w: %s at slot %d", errBlockDisagrees, key, slot)
-		}
-	}
-	result.AccountsChecked = len(keys)
+	result.AccountsChecked = checked
 	// Every transaction, against the outcome the node stored for it.
 	if encoded := storedHints.encodedFor(slot); encoded != nil {
 		blockhash, hints, err := DecodeReplayHints(encoded)
@@ -466,4 +455,30 @@ func (q *CheckpointQuerier) blockFromHistory(ctx context.Context, slot uint64) (
 	}
 	result.Check = time.Since(checkStart)
 	return result, nil
+}
+
+// checkWrites compares every account a run of from's block wrote with the
+// state recorded for the slot, and returns how many it compared.
+func (q *CheckpointQuerier) checkWrites(ctx context.Context, from *historyStart, slot uint64) (int, error) {
+	var keys []solana.PublicKey
+	var wrote []*accounts.Account
+	from.replay.tail.overlay.RangeVersions(func(at uint64, acct *accounts.Account) {
+		if at == slot && acct != nil {
+			keys = append(keys, acct.Key)
+			wrote = append(wrote, acct)
+		}
+	})
+	if len(keys) == 0 && len(from.block.Transactions) > 0 {
+		return 0, fmt.Errorf("%w: the run of slot %d left no accounts to compare", errBlockDisagrees, slot)
+	}
+	recorded, err := accountsAtInParts(ctx, from.source, slot, keys, q.blockWorkers())
+	if err != nil {
+		return 0, err
+	}
+	for i, key := range keys {
+		if !sameAccountState(wrote[i], recorded[i]) {
+			return 0, fmt.Errorf("%w: %s at slot %d", errBlockDisagrees, key, slot)
+		}
+	}
+	return len(keys), nil
 }

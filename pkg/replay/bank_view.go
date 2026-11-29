@@ -1,6 +1,8 @@
 package replay
 
 import (
+	"sync/atomic"
+
 	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -31,5 +33,25 @@ func newBankView(block *b.Block, slotCtx *sealevel.SlotCtx, transactionCount uin
 	v.LatestEvictedBlockhash = solana.Hash(slotCtx.LatestEvictedBlockhash)
 	v.EpochStakes = slotCtx.VoteAccts
 	v.TotalEpochStake = slotCtx.TotalEpochStake
+	v.Replayable, v.NumSignatures = true, slotCtx.NumSignatures
+	if publishViewSignatures.Load() {
+		prefixes := make([]uint64, len(block.Transactions))
+		for i, tx := range block.Transactions {
+			if tx != nil && len(tx.Signatures) > 0 {
+				prefixes[i] = bankview.SignaturePrefix(tx.Signatures[0][:])
+			}
+		}
+		v.SignaturePrefixes = prefixes
+	}
 	return v
 }
+
+// publishViewSignatures makes each published bank list its block's
+// signature prefixes, for queries about finalized blocks that are not folded
+// yet. Off by default: it is one small allocation per block on the replay
+// thread, wanted only by a node that answers such queries.
+var publishViewSignatures atomic.Bool
+
+// PublishViewSignatures turns the listing on or off. Set before replay
+// starts.
+func PublishViewSignatures(on bool) { publishViewSignatures.Store(on) }

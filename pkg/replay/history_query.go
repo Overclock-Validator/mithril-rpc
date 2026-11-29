@@ -411,6 +411,20 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 		EpochStakes:            stakes.Stakes,
 		TotalEpochStake:        stakes.TotalStake,
 	}
+	replay := newReplayOnBank(q.DB, tail, schedule, workers, bank, epoch, at.NumSignatures)
+	if historyBankCheck {
+		if difference := q.checkHistoryBank(ctx, replay, source, at, schedule, bankKeys, bankAccounts); difference != "" {
+			return nil, fmt.Errorf("%w: bank at slot %d built directly differs from the record path: %s", errHistoryCannotAnswer, at.Slot, difference)
+		}
+	}
+	return replay, nil
+}
+
+// newReplayOnBank is a private replay standing on bank, a completed bank
+// whose block processed numSignatures signatures, reading accounts through
+// tail. It keeps no running account hash, so the bank hash a block computes
+// on it is not the block's.
+func newReplayOnBank(db *accountsdb.AccountsDb, tail *checkpointTail, schedule *sealevel.SysvarEpochSchedule, workers int, bank *ChainTipSnapshot, epoch, numSignatures uint64) *CheckpointReplay {
 	ltHash := &lthash.LtHash{}
 	ltHash.InitWithHash(zeroHistoryLtHash[:])
 	parent := &sealevel.SlotCtx{
@@ -423,21 +437,22 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 		TotalEpochStake:        bank.TotalEpochStake,
 		LatestEvictedBlockhash: bank.LatestEvictedBlockhash,
 		FeeRateGovernor:        bank.PrevFeeGovernor,
-		NumSignatures:          at.NumSignatures,
+		NumSignatures:          numSignatures,
 		Blockhash:              bank.LastBlockhash,
 		Features:               bank.Features,
 	}
-	replay := &CheckpointReplay{
-		db: q.DB, tail: tail, epochSchedule: schedule, workers: max(1, workers),
+	return &CheckpointReplay{
+		db: db, tail: tail, epochSchedule: schedule, workers: max(1, workers),
 		statuses: NewTransactionStatusCache(), hashes: &persistedTracker{},
 		bank: bank, parent: parent, parentSysvars: bank.BankSysvars, blockHeight: bank.BlockHeight, epoch: epoch,
 	}
-	if historyBankCheck {
-		if difference := q.checkHistoryBank(ctx, replay, source, at, schedule, bankKeys, bankAccounts); difference != "" {
-			return nil, fmt.Errorf("%w: bank at slot %d built directly differs from the record path: %s", errHistoryCannotAnswer, at.Slot, difference)
-		}
-	}
-	return replay, nil
+}
+
+// slotAccounts reads accounts as of a slot: nil for an account that did not
+// exist or held no lamports then. Account history is one, the node's
+// unfolded tail another (tail_query.go).
+type slotAccounts interface {
+	at(ctx context.Context, slot uint64, keys []solana.PublicKey) ([]*accounts.Account, error)
 }
 
 // historyStart is a replay standing on the bank of a folded block's parent,
@@ -445,7 +460,7 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 type historyStart struct {
 	replay         *CheckpointReplay
 	block          *b.Block
-	source         *historyAccounts
+	source         slotAccounts
 	parent, target history.SlotBank
 	parts          HistorySetup
 }

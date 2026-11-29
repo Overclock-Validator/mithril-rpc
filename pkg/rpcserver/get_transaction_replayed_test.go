@@ -45,6 +45,22 @@ func (f fakeTransactionReplayer) BlockHeader(context.Context, uint64) (*replay.B
 	return nil, replay.ErrSlotNotCheckpointed
 }
 
+func (f fakeTransactionReplayer) ReplayTailBlock(context.Context, *replay.TailBlock) (*replay.BlockReplay, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
+func (f fakeTransactionReplayer) TailBlockSignatures(*replay.TailBlock) ([]solana.Signature, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
+func (f fakeTransactionReplayer) ReplayTailTransaction(context.Context, *replay.TailBlock, solana.Signature) (*replay.TransactionReplay, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
+func (f fakeTransactionReplayer) TailStatus(context.Context, *replay.TailBlock, solana.Signature) (*replay.TransactionStatus, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
 func (f fakeTransactionReplayer) BlockHeaderOnly(context.Context, uint64) (*replay.BlockReplay, error) {
 	return nil, replay.ErrSlotNotCheckpointed
 }

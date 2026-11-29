@@ -114,3 +114,51 @@ func TestViewAtSlotConcurrentWithPublisher(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// A read finds the unfolded banks whose block lists a signature's prefix:
+// newest first, never a folded bank, never one after the read's own.
+func TestTailWithSignatureWalksUnfoldedBanks(t *testing.T) {
+	ta := newTestAccounts()
+	ta.through.Store(80)
+	var p Publisher
+	p.Reset(ta)
+	wanted := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	other := []byte{9, 9, 9, 9, 9, 9, 9, 9}
+	for _, slot := range []uint64{80, 81, 83, 84, 85} {
+		v := view(slot)
+		v.SignaturePrefixes = []uint64{SignaturePrefix(other), SignaturePrefix(wanted)}
+		if slot == 83 {
+			v.SignaturePrefixes = []uint64{SignaturePrefix(other)}
+		}
+		p.PublishProcessed(v)
+	}
+	p.MarkDurable(80)
+	p.MarkFinalized(84)
+	err := p.Do(context.Background(), Finalized, 0, func(r *Read) error {
+		var slots []uint64
+		r.TailWithSignature(wanted, func(v *View, position int) bool {
+			if position != 1 {
+				t.Fatalf("slot %d: position %d", v.Slot, position)
+			}
+			slots = append(slots, v.Slot)
+			return true
+		})
+		// 85 is not finalized, 83 does not list it, 80 is folded.
+		if len(slots) != 2 || slots[0] != 84 || slots[1] != 81 {
+			t.Fatalf("found in %v", slots)
+		}
+		calls := 0
+		r.TailWithSignature(wanted, func(*View, int) bool { calls++; return false })
+		if calls != 1 {
+			t.Fatalf("walk continued after the caller stopped it: %d calls", calls)
+		}
+		r.TailWithSignature([]byte{7}, func(*View, int) bool { t.Fatal("a short signature matched"); return false })
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if SignaturePrefix(wanted) != 0x0102030405060708 {
+		t.Fatalf("prefix %x", SignaturePrefix(wanted))
+	}
+}

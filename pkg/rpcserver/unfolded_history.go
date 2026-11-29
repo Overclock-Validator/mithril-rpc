@@ -9,6 +9,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 )
@@ -128,6 +129,178 @@ func (server *RpcServer) unfoldedBlockHeader(ctx context.Context, slot uint64) (
 		return nil, err
 	}
 	return result, nil
+}
+
+// tailBlock describes view's block to the querier: the bank of its parent and
+// a reader of accounts as of either slot, all within read r. ok is false when
+// the views cannot describe it: the bank or its parent was not published by
+// replay (a bank the node started from), or the parent is no longer retained.
+func tailBlock(ctx context.Context, r *bankview.Read, view *bankview.View) (*replay.TailBlock, bool, error) {
+	if !view.Replayable {
+		return nil, false, nil
+	}
+	parent, _, ok := r.ViewAtSlot(view.ParentSlot)
+	if !ok || !parent.Replayable {
+		return nil, false, nil
+	}
+	bank, err := viewExecutionBankAt(ctx, r, parent)
+	if err != nil {
+		return nil, false, err
+	}
+	return &replay.TailBlock{
+		Slot: view.Slot, ParentSlot: view.ParentSlot, BlockHeight: view.BlockHeight,
+		Blockhash: view.Blockhash, PreviousBlockhash: parent.Blockhash,
+		ParentBank: bank, ParentNumSignatures: parent.NumSignatures,
+		Accounts: func(ctx context.Context, slot uint64, keys []solana.PublicKey) ([]*accounts.Account, error) {
+			return r.AccountsAtSlot(ctx, keys, slot, bankview.NoDataLimit)
+		},
+	}, true, nil
+}
+
+// tailUnanswerable reports an error that means the tail cannot answer for a
+// block it does describe, as opposed to a failure: the block's shreds are
+// not held, or it is the first block of an epoch. Account history answers
+// once the block is folded.
+func tailUnanswerable(err error) bool {
+	return errors.Is(err, replay.ErrTailBlockNotHeld) || errors.Is(err, replay.ErrCheckpointReplayCrossesEpoch)
+}
+
+// tailReplayedBlock answers getBlock for an unfolded finalized block: its
+// signatures from the shreds, or the whole block executed again. It returns
+// nil, nil when the slot is not one the tail can answer for.
+func (server *RpcServer) tailReplayedBlock(ctx context.Context, slot uint64, execute bool) (*replay.BlockReplay, error) {
+	var result *replay.BlockReplay
+	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+		result = nil
+		view, _, ok := unfoldedSlot(r, slot)
+		if !ok {
+			return nil
+		}
+		block, ok, err := tailBlock(ctx, r, view)
+		if err != nil || !ok {
+			return err
+		}
+		if execute {
+			got, err := server.transactionReplayer.ReplayTailBlock(ctx, block)
+			if err != nil {
+				if tailUnanswerable(err) {
+					return nil
+				}
+				return err
+			}
+			result = got
+			return nil
+		}
+		signatures, err := server.transactionReplayer.TailBlockSignatures(block)
+		if err != nil {
+			if tailUnanswerable(err) {
+				return nil
+			}
+			return err
+		}
+		found, err := r.AccountsAtSlot(ctx, []solana.PublicKey{sealevel.SysvarClockAddr}, slot, bankview.NoDataLimit)
+		if err != nil {
+			return err
+		}
+		result = &replay.BlockReplay{
+			Slot: block.Slot, ParentSlot: block.ParentSlot, BlockHeight: block.BlockHeight,
+			Blockhash: block.Blockhash, PreviousBlockhash: block.PreviousBlockhash,
+			BlockTime: clockTimeAtSlot(found[0], slot), Signatures: signatures,
+		}
+		return nil
+	})
+	if !answered {
+		return nil, err
+	}
+	return result, nil
+}
+
+// tailTransaction answers getTransaction for a transaction of an unfolded
+// finalized block. It returns nil, nil when no such block holds it.
+func (server *RpcServer) tailTransaction(ctx context.Context, signature solana.Signature) (*replay.TransactionReplay, error) {
+	var result *replay.TransactionReplay
+	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+		result = nil
+		var failure error
+		r.TailWithSignature(signature[:], func(view *bankview.View, _ int) bool {
+			block, ok, err := tailBlock(ctx, r, view)
+			if err != nil {
+				failure = err
+				return false
+			}
+			if !ok {
+				return true
+			}
+			got, err := server.transactionReplayer.ReplayTailTransaction(ctx, block, signature)
+			switch {
+			case err == nil:
+				result = got
+				return false
+			case errors.Is(err, replay.ErrTransactionNotInBlock):
+				return true // another signature with the same first bytes
+			default:
+				// Also when the block's shreds are not held: the block may
+				// hold the transaction, so "not found" would be a guess.
+				failure = err
+				return false
+			}
+		})
+		return failure
+	})
+	if !answered {
+		return nil, err
+	}
+	return result, nil
+}
+
+// tailStatuses fills in the outcome of every signature that an unfolded
+// finalized block holds, and returns the finalized slot the answer is for.
+// known is false when the node has no finalized tail to look in.
+func (server *RpcServer) tailStatuses(ctx context.Context, signatures []solana.Signature, results []txstatus.CachedResult) (contextSlot uint64, known bool, err error) {
+	found := make([]txstatus.CachedResult, len(signatures))
+	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+		clear(found)
+		contextSlot = r.View.Slot
+		for i, signature := range signatures {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var failure error
+			r.TailWithSignature(signature[:], func(view *bankview.View, _ int) bool {
+				block, ok, err := tailBlock(ctx, r, view)
+				if err != nil {
+					failure = err
+					return false
+				}
+				if !ok {
+					return true
+				}
+				status, err := server.transactionReplayer.TailStatus(ctx, block, signature)
+				if err != nil {
+					failure = err
+					return false
+				}
+				if status == nil {
+					return true
+				}
+				found[i] = txstatus.CachedResult{Slot: status.Slot, Found: true, Finalized: true, Error: status.Error}
+				return false
+			})
+			if failure != nil {
+				return failure
+			}
+		}
+		return nil
+	})
+	if !answered {
+		return 0, false, err
+	}
+	for i, result := range found {
+		if result.Found {
+			results[i] = result
+		}
+	}
+	return contextSlot, true, nil
 }
 
 // readFinalizedTail runs fn in a read of the finalized bank, for answering

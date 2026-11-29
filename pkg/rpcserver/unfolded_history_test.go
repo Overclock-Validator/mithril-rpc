@@ -2,7 +2,10 @@ package rpcserver
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"math"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -39,6 +42,12 @@ func newUnfoldedBank(t *testing.T) (*simBank, *pastBankReplayer) {
 		v.FeeRateGovernor = sealevel.FeeRateGovernor{LamportsPerSignature: 5000, PrevLamportsPerSignature: 5000}
 		v.LatestEvictedBlockhash = solana.Hash{0xee}
 		v.EpochStakes, v.TotalEpochStake = map[solana.PublicKey]uint64{{1}: 9}, 9
+		// As replay publishes a bank: its signature count and the
+		// signatures of its block (tailSignature of the slot, and one every
+		// block shares the first bytes of).
+		v.Replayable, v.NumSignatures = true, slot
+		own := tailSignatureOf(slot)
+		v.SignaturePrefixes = []uint64{bankview.SignaturePrefix(sharedPrefixSignature[:]), bankview.SignaturePrefix(own[:])}
 		views.PublishProcessed(v)
 	}
 	views.MarkFinalized(14)
@@ -145,4 +154,235 @@ func TestUnfoldedPathYieldsWithoutAFinalizedBank(t *testing.T) {
 	_, err = b.server.GetBlockTime(context.Background(), mustRawParams(t, []interface{}{12}))
 	require.Error(t, err)
 	require.NotErrorAs(t, err, &unhealthy)
+}
+
+// tailSignatureOf is the signature the fixture lists in slot's block alone.
+func tailSignatureOf(slot uint64) solana.Signature {
+	return solana.Signature{byte(slot), 0xaa, 1, 2, 3, 4, 5, 6, 7}
+}
+
+// sharedPrefixSignature is listed in every block of the fixture.
+var sharedPrefixSignature = solana.Signature{0xcc, 1, 2, 3, 4, 5, 6, 7}
+
+// tailReplayer answers tail queries from canned results and records the
+// blocks it was handed.
+type tailReplayer struct {
+	fakeTransactionReplayer
+	blocks      []*replay.TailBlock
+	holds       map[uint64]bool // slots whose block holds sharedPrefixSignature
+	notHeld     map[uint64]bool // slots whose shreds are gone
+	historyAsks int
+	statusAsks  int
+}
+
+func (f *tailReplayer) holdsSignature(block *replay.TailBlock, signature solana.Signature) bool {
+	return signature == tailSignatureOf(block.Slot) || (signature == sharedPrefixSignature && f.holds[block.Slot])
+}
+
+func (f *tailReplayer) ReplayTailTransaction(_ context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionReplay, error) {
+	f.blocks = append(f.blocks, block)
+	if f.notHeld[block.Slot] {
+		return nil, replay.ErrTailBlockNotHeld
+	}
+	if !f.holdsSignature(block, signature) {
+		return nil, replay.ErrTransactionNotInBlock
+	}
+	return &replay.TransactionReplay{Slot: block.Slot, Signature: signature}, nil
+}
+
+func (f *tailReplayer) TailStatus(_ context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionStatus, error) {
+	f.blocks = append(f.blocks, block)
+	if f.notHeld[block.Slot] {
+		return nil, replay.ErrTailBlockNotHeld
+	}
+	if !f.holdsSignature(block, signature) {
+		return nil, nil
+	}
+	status := &replay.TransactionStatus{Slot: block.Slot}
+	if block.Slot == 14 {
+		status.Error = []byte(`{"InstructionError":[0,"Custom"]}`)
+	}
+	return status, nil
+}
+
+func (f *tailReplayer) ReplayTailBlock(_ context.Context, block *replay.TailBlock) (*replay.BlockReplay, error) {
+	f.blocks = append(f.blocks, block)
+	if f.notHeld[block.Slot] {
+		return nil, replay.ErrTailBlockNotHeld
+	}
+	return &replay.BlockReplay{Slot: block.Slot, ParentSlot: block.ParentSlot, Executed: true}, nil
+}
+
+func (f *tailReplayer) TailBlockSignatures(block *replay.TailBlock) ([]solana.Signature, error) {
+	f.blocks = append(f.blocks, block)
+	if f.notHeld[block.Slot] {
+		return nil, replay.ErrTailBlockNotHeld
+	}
+	return []solana.Signature{tailSignatureOf(block.Slot)}, nil
+}
+
+func (f *tailReplayer) FindTransaction(context.Context, solana.Signature) (*replay.TransactionReplay, error) {
+	f.historyAsks++
+	return nil, nil
+}
+
+func (f *tailReplayer) FindStatus(context.Context, solana.Signature) (*replay.TransactionStatus, error) {
+	f.statusAsks++
+	return nil, nil
+}
+
+func newTailBank(t *testing.T) (*simBank, *tailReplayer) {
+	t.Helper()
+	b, _ := newUnfoldedBank(t)
+	replayer := &tailReplayer{holds: map[uint64]bool{}, notHeld: map[uint64]bool{}}
+	b.server.transactionReplayer = replayer
+	return b, replayer
+}
+
+// A transaction of a finalized block that is not folded yet is found through
+// the bank views, and the querier is handed that block's parent bank and
+// accounts as of either slot.
+func TestTailTransactionIsFoundThroughTheViews(t *testing.T) {
+	b, replayer := newTailBank(t)
+	got, err := b.server.tailTransaction(context.Background(), tailSignatureOf(12))
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.EqualValues(t, 12, got.Slot)
+	require.Len(t, replayer.blocks, 1)
+	block := replayer.blocks[0]
+	require.EqualValues(t, 12, block.Slot)
+	require.EqualValues(t, 10, block.ParentSlot)
+	require.Equal(t, [32]byte(solana.Hash{12}), block.Blockhash)
+	require.Equal(t, [32]byte(solana.Hash{10}), block.PreviousBlockhash)
+	require.EqualValues(t, 10, block.ParentBank.Slot)
+	require.EqualValues(t, 10, block.ParentNumSignatures)
+
+	// A signature only the processed block lists, and one no block lists,
+	// are not in the tail.
+	for _, signature := range []solana.Signature{tailSignatureOf(20), {0x55}} {
+		got, err = b.server.tailTransaction(context.Background(), signature)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+
+	// Several blocks list the same first bytes: each is asked, newest
+	// first, until one holds the signature.
+	replayer.blocks, replayer.holds[12] = nil, true
+	got, err = b.server.tailTransaction(context.Background(), sharedPrefixSignature)
+	require.NoError(t, err)
+	require.EqualValues(t, 12, got.Slot)
+	require.Len(t, replayer.blocks, 2)
+	require.EqualValues(t, 14, replayer.blocks[0].Slot)
+
+	// A block whose shreds are gone may hold the transaction: an error,
+	// never "not found".
+	replayer.notHeld[14] = true
+	_, err = b.server.tailTransaction(context.Background(), sharedPrefixSignature)
+	require.ErrorIs(t, err, replay.ErrTailBlockNotHeld)
+}
+
+// The accounts a tail query reads are those of the slot it names.
+func TestTailBlockReadsAccountsAsOfEitherSlot(t *testing.T) {
+	b, replayer := newTailBank(t)
+	payer := b.payer.PublicKey()
+	balances := map[uint64]uint64{}
+	replayer.holds[14] = true
+	err := b.server.readView(context.Background(), commitmentConfig{level: bankview.Finalized}, func(r *bankview.Read) error {
+		view, _, ok := unfoldedSlot(r, 14)
+		require.True(t, ok)
+		block, ok, err := tailBlock(context.Background(), r, view)
+		require.NoError(t, err)
+		require.True(t, ok)
+		for _, slot := range []uint64{block.ParentSlot, block.Slot} {
+			found, err := block.Accounts(context.Background(), slot, []solana.PublicKey{payer, {0x77}})
+			require.NoError(t, err)
+			require.Nil(t, found[1])
+			balances[slot] = found[0].Lamports
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]uint64{12: 8_000_000_000, 14: 7_000_000_000}, balances)
+}
+
+// getBlock for an unfolded finalized block: signatures come from its shreds
+// with the header from the views, a whole block is executed again, and a
+// block the tail cannot answer for is left to account history.
+func TestTailBlockAnswersGetBlock(t *testing.T) {
+	b, replayer := newTailBank(t)
+	listed, err := b.server.tailReplayedBlock(context.Background(), 12, false)
+	require.NoError(t, err)
+	require.Equal(t, []solana.Signature{tailSignatureOf(12)}, listed.Signatures)
+	require.False(t, listed.SignaturesMissing)
+	require.EqualValues(t, 10, listed.ParentSlot)
+	require.Equal(t, [32]byte(solana.Hash{12}), listed.Blockhash)
+	require.Equal(t, [32]byte(solana.Hash{10}), listed.PreviousBlockhash)
+	require.NotNil(t, listed.BlockTime)
+
+	executed, err := b.server.tailReplayedBlock(context.Background(), 14, true)
+	require.NoError(t, err)
+	require.True(t, executed.Executed)
+	require.EqualValues(t, 14, executed.Slot)
+
+	for _, slot := range []uint64{20, 13, 9} { // processed only, skipped, before the tail
+		none, err := b.server.tailReplayedBlock(context.Background(), slot, true)
+		require.NoError(t, err)
+		require.Nil(t, none, "slot %d", slot)
+	}
+	replayer.notHeld[14] = true
+	none, err := b.server.tailReplayedBlock(context.Background(), 14, true)
+	require.NoError(t, err)
+	require.Nil(t, none, "a block whose shreds are gone waits for account history")
+}
+
+// getSignatureStatuses on a node that keeps no outcomes in memory: a
+// transaction of an unfolded finalized block is reported finalized, and
+// account history is searched only when asked.
+func TestSignatureStatusesFromTheTail(t *testing.T) {
+	b, replayer := newTailBank(t)
+	endpoint := httptest.NewServer(b.server)
+	t.Cleanup(endpoint.Close)
+	params := func(search bool) string {
+		return fmt.Sprintf(`[[%q,%q,%q],{"searchTransactionHistory":%t}]`, tailSignatureOf(12), tailSignatureOf(14), solana.Signature{0x55}, search)
+	}
+	body := getBlockHistoryHTTPCall(t, endpoint, "getSignatureStatuses", params(false))
+	require.NotContains(t, body, "error")
+	var result struct {
+		Context struct{ Slot uint64 }
+		Value   []*struct {
+			Slot               uint64
+			Err                json.RawMessage
+			ConfirmationStatus string
+		}
+	}
+	require.NoError(t, json.Unmarshal(body["result"], &result))
+	require.EqualValues(t, 14, result.Context.Slot)
+	require.Len(t, result.Value, 3)
+	require.EqualValues(t, 12, result.Value[0].Slot)
+	require.JSONEq(t, "null", string(result.Value[0].Err))
+	require.Equal(t, "finalized", result.Value[0].ConfirmationStatus)
+	require.EqualValues(t, 14, result.Value[1].Slot)
+	require.JSONEq(t, `{"InstructionError":[0,"Custom"]}`, string(result.Value[1].Err))
+	require.Nil(t, result.Value[2])
+	require.Zero(t, replayer.statusAsks, "account history was searched without being asked")
+
+	body = getBlockHistoryHTTPCall(t, endpoint, "getSignatureStatuses", params(true))
+	require.NotContains(t, body, "error")
+	require.Equal(t, 1, replayer.statusAsks, "only the signature the tail does not hold is looked up in history")
+
+	// A block that may hold the signature but cannot be read fails the
+	// call: null would say the transaction does not exist.
+	replayer.notHeld[12] = true
+	body = getBlockHistoryHTTPCall(t, endpoint, "getSignatureStatuses", params(false))
+	require.Contains(t, body, "error")
+}
+
+// getTransaction asks the tail before account history, so a block folded
+// between the two lookups is still found.
+func TestGetTransactionAsksTheTailFirst(t *testing.T) {
+	b, replayer := newTailBank(t)
+	got, err := b.server.replayedTransaction(context.Background(), solana.Signature{0x55}, blockHistoryConfig{encoding: "json"})
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.Equal(t, 1, replayer.historyAsks)
 }

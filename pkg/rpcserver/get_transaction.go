@@ -82,6 +82,12 @@ type TransactionReplayer interface {
 	// BlockDependencies lists a folded block's transactions and what each
 	// changed, without executing; ReplayBlockTransaction executes one of them
 	// with the earlier ones it depends on.
+	// The same answers for a finalized block that is not folded yet, which
+	// the bank views describe (unfolded_history.go).
+	ReplayTailBlock(ctx context.Context, block *replay.TailBlock) (*replay.BlockReplay, error)
+	TailBlockSignatures(block *replay.TailBlock) ([]solana.Signature, error)
+	ReplayTailTransaction(ctx context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionReplay, error)
+	TailStatus(ctx context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionStatus, error)
 	BlockDependencies(ctx context.Context, slot uint64) (*replay.BlockDependencies, error)
 	ReplayBlockTransaction(ctx context.Context, slot uint64, index int, maxData int) (*replay.TransactionReplay, error)
 }
@@ -110,7 +116,13 @@ const (
 )
 
 func (server *RpcServer) replayedTransaction(ctx context.Context, signature solana.Signature, config blockHistoryConfig) (*GetTransactionResp, error) {
-	result, err := server.transactionReplayer.FindTransaction(ctx, signature)
+	// The unfolded tail first, then account history: a block that is folded
+	// between the two lookups is then found by the second. The other order
+	// could miss it in both.
+	result, err := server.tailTransaction(ctx, signature)
+	if err == nil && result == nil {
+		result, err = server.transactionReplayer.FindTransaction(ctx, signature)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
