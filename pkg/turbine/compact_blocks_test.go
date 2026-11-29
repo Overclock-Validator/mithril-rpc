@@ -124,7 +124,11 @@ func TestSpoolArchiveCompactsOlderSlots(t *testing.T) {
 	_, err = os.Stat(filepath.Join(compact, CompactFileName(200)))
 	require.NoError(t, err)
 
-	require.False(t, last.Offer(1) && false)
+	// Slots below the floor are refused, so the caller deletes them.
+	SetBlockArchiveFloor(150)
+	defer SetBlockArchiveFloor(0)
+	require.False(t, last.Offer(149))
+	require.True(t, last.Offer(150))
 	var none *BlockCompactor
 	require.False(t, none.Offer(1))
 	none.Close()

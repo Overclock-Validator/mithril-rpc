@@ -86,3 +86,11 @@ func TestNullSlotAndUnknownSimulateOptionAreRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, checkSimulateConfig(conf))
 }
+
+// A node that keeps no signature outcomes says which setting is missing.
+func TestSignatureStatusesNamesTheMissingServeLevel(t *testing.T) {
+	_, err := (&RpcServer{}).GetSignatureStatuses(t.Context(), []byte(`[[],{"searchTransactionHistory":true}]`))
+	var notServed *methodNotServedError
+	require.ErrorAs(t, err, &notServed)
+	require.Contains(t, notServed.Error(), "rpc.serve wallet")
+}

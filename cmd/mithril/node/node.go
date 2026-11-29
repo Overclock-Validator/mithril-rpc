@@ -2731,6 +2731,12 @@ postBootstrap:
 	if historyErr != nil {
 		klog.Fatalf("unable to open transaction history: %v", historyErr)
 	}
+	// Blocks at or before the snapshot slot can never be executed again on
+	// this node's state: shreds of them picked up while it bootstrapped are
+	// not worth compacting.
+	if mithrilState != nil {
+		turbine.SetBlockArchiveFloor(mithrilState.SnapshotSlot + 1)
+	}
 	var rpcServer *rpcserver.RpcServer
 	if rpcPort < 0 || rpcPort > 65535 {
 		klog.Fatalf("invalid port: %d", rpcPort)

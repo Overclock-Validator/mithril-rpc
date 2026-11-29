@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/klauspost/compress/zstd"
@@ -172,11 +173,23 @@ func StartBlockCompactor(rawDir, dir string, maxBytes int64) (*BlockCompactor, e
 	return c, nil
 }
 
+// blockArchiveFloor is the first slot worth compacting: see
+// SetBlockArchiveFloor.
+var blockArchiveFloor atomic.Uint64
+
+// SetBlockArchiveFloor makes the compact tier leave out every slot below
+// floor: they are deleted when they leave the raw window. The node sets it
+// to the slot after its snapshot, below which no block can be executed
+// again. A node fresh from a snapshot otherwise offers thousands of such
+// slots at once, which fills the compactor's queue and pushes useful slots
+// out of it.
+func SetBlockArchiveFloor(floor uint64) { blockArchiveFloor.Store(floor) }
+
 // Offer hands slot's raw file to the compactor, which deletes it once the
 // compact form is written. It reports false, leaving the file to the caller,
 // when the compactor is closed or its queue is full.
 func (c *BlockCompactor) Offer(slot uint64) bool {
-	if c == nil {
+	if c == nil || slot < blockArchiveFloor.Load() {
 		return false
 	}
 	select {

@@ -546,8 +546,31 @@ func (t *unrootedTail) flush(through uint64) (uint64, *state.ResumeContext, erro
 	return t.promoteChunked(through, true)
 }
 
+// stageHistory returns what stages account history's bank records, hints and
+// signature index for each chunk of a fold made on the replay thread, or nil
+// when account history is off. The fold worker does the same in buildFoldJob
+// and runFoldJob; without it a forced fold (the flush at an epoch boundary
+// and at shutdown) wrote the accounts of its slots to history and nothing
+// else, so no query could find a transaction in them or rebuild their bank.
+func (t *unrootedTail) stageHistory() func(chunk []accounts.SlotDelta, through uint64) {
+	hb, ok := t.committer.(historyBankStager)
+	if !ok || !hb.HistoryEnabled() {
+		return nil
+	}
+	root := t.rootContext
+	return func(chunk []accounts.SlotDelta, through uint64) {
+		bank := foldHistoryBank(chunk, t.contexts, t.sigPrefixes, through, root)
+		attachReplayHints(bank)
+		hb.StageHistoryBank(bank)
+		// The next chunk of the same fold starts after this one's top.
+		if top := t.contexts[through]; top != nil {
+			root = top
+		}
+	}
+}
+
 func (t *unrootedTail) promoteChunked(through uint64, force bool) (uint64, *state.ResumeContext, error) {
-	promotedThrough, err := promoteRootedBatchedWithStakeTotals(t.overlay, through, t.bankhashes, t.contexts, t.committer, t.batchSlots, t.stakeIdxDir, force, t.stakeTotals, t.transactionStatusCheckpointHooks)
+	promotedThrough, err := promoteRootedBatchedWithStakeTotals(t.overlay, through, t.bankhashes, t.contexts, t.committer, t.batchSlots, t.stakeIdxDir, force, t.stakeTotals, t.stageHistory(), t.transactionStatusCheckpointHooks)
 	if promotedThrough == 0 {
 		return 0, nil, err
 	}
@@ -1232,7 +1255,7 @@ func promoteRootedBatched(
 	force bool,
 	hookOverrides ...TransactionStatusCheckpointHooks,
 ) (promotedThrough uint64, err error) {
-	return promoteRootedBatchedWithStakeTotals(overlay, through, bankhashes, contexts, committer, batchSlots, stakeIdxDir, force, nil, hookOverrides...)
+	return promoteRootedBatchedWithStakeTotals(overlay, through, bankhashes, contexts, committer, batchSlots, stakeIdxDir, force, nil, nil, hookOverrides...)
 }
 
 // promoteRootedBatchedWithStakeTotals is promoteRootedBatched that also writes
@@ -1248,6 +1271,7 @@ func promoteRootedBatchedWithStakeTotals(
 	stakeIdxDir string,
 	force bool,
 	stakeTotals *stakeTotalsTracker,
+	stage func(chunk []accounts.SlotDelta, through uint64),
 	hookOverrides ...TransactionStatusCheckpointHooks,
 ) (promotedThrough uint64, err error) {
 	hooks, err := resolveTransactionStatusCheckpointHooks(TransactionStatusCheckpointHooks{}, hookOverrides)
@@ -1336,6 +1360,9 @@ func promoteRootedBatchedWithStakeTotals(
 			}
 		}
 
+		if stage != nil {
+			stage(chunk, chunkThrough)
+		}
 		if _, cerr := committer.CommitBatch(chunk, chunkThrough, chunkBankhashes, ctxJSON); cerr != nil {
 			err = fmt.Errorf("promote chunk through slot %d: %w", chunkThrough, cerr)
 			break
