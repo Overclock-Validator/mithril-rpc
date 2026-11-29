@@ -53,6 +53,29 @@ type segment struct {
 	// base is the bank record of the block before the segment's first chunk,
 	// kept with that chunk; nil when it was not recorded.
 	base *SlotBank
+	// floor is the oldest slot the segment can answer for when that is after
+	// its first chunk's nominal start (see setFloor), otherwise 0.
+	floor uint64
+}
+
+// setFloor limits a segment whose first chunk starts at slot 1. Before the
+// first fold of a store built from a snapshot knew its starting slot, it was
+// recorded from slot 1, though nothing before its first block is known.
+// Such a chunk answers from its first recorded change on.
+func (s *segment) setFloor() error {
+	if s.from() != 1 {
+		return nil
+	}
+	floor := s.chunks[0].to
+	if err := s.chunks[0].reader.records(func(r *Record) {
+		for i := range r.Diffs {
+			floor = min(floor, r.Diffs[i].Slot)
+		}
+	}); err != nil {
+		return err
+	}
+	s.floor = floor
+	return nil
 }
 
 // readFrom is the oldest slot whose accounts can be read: the segment's base
@@ -63,7 +86,7 @@ func (s *segment) readFrom() uint64 {
 	if s.base != nil {
 		return s.base.Slot
 	}
-	return s.from()
+	return max(s.from(), s.floor)
 }
 
 func (s *segment) from() uint64 { return s.chunks[0].from }
@@ -273,6 +296,9 @@ func (s *Store) loadSegment(dir string, last bool, expect uint64, have bool) (se
 		return nil, damaged, os.RemoveAll(dir)
 	}
 	seg.base = readBase(seg.chunks[0])
+	if err := seg.setFloor(); err != nil {
+		return nil, damaged, err
+	}
 	seg.loadSigs(sigNames)
 	open := last && len(seg.chunks) < s.segmentChunks
 	if !open {
@@ -386,7 +412,7 @@ func (s *Store) Range() (from, through uint64, ok bool) {
 	if len(s.segments) == 0 {
 		return 0, 0, false
 	}
-	return s.segments[0].from(), s.segments[len(s.segments)-1].to(), true
+	return max(s.segments[0].from(), s.segments[0].floor), s.segments[len(s.segments)-1].to(), true
 }
 
 // SlotWrites is every account version a slot produced, in any order.

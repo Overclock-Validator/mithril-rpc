@@ -131,7 +131,7 @@ func (db *AccountsDb) recordHistory(deltas []accounts.SlotDelta, throughSlot uin
 		return
 	}
 	start := time.Now()
-	from := db.DurableThrough() + 1
+	from := historyFrom(db.DurableThrough(), deltas, throughSlot, bank)
 	if bank != nil && !bankWithin(bank, from, throughSlot) {
 		mlog.Log.Warnf("history: bank context staged for another fold; recording %d..%d without it", from, throughSlot)
 		bank = nil
@@ -182,6 +182,25 @@ func (db *AccountsDb) recordHistory(deltas []accounts.SlotDelta, throughSlot uin
 	st.AppendNanos += uint64(time.Since(start))
 	st.PrevNanos += uint64(prevNanos)
 	st.LastThrough = throughSlot
+}
+
+// historyFrom is the first slot a fold's history describes: the one after the
+// durable store's newest fold. A store that has folded nothing yet, such as
+// one just built from a snapshot, starts after the block the fold builds on,
+// which the bank context names, or at the fold's first block when it does
+// not. The store's accounts are a snapshot's, so nothing before that is known.
+func historyFrom(durable uint64, deltas []accounts.SlotDelta, through uint64, bank *history.BankData) uint64 {
+	if durable != 0 {
+		return durable + 1
+	}
+	from := through
+	for _, sd := range deltas {
+		from = min(from, sd.Slot)
+	}
+	if bank != nil && bank.Base != nil && bank.Base.Slot.Slot < from {
+		from = bank.Base.Slot.Slot + 1
+	}
+	return from
 }
 
 func bankWithin(b *history.BankData, from, to uint64) bool {
