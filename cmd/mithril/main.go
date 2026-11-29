@@ -11,6 +11,7 @@ import (
 	"github.com/Overclock-Validator/mithril/cmd/mithril/configcmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/corpuscmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/dashboardcmd"
+	"github.com/Overclock-Validator/mithril/cmd/mithril/forkcmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/node"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/setidentitycmd"
 	"github.com/Overclock-Validator/mithril/cmd/mithril/setupcmd"
@@ -65,6 +66,7 @@ func init() {
 		&setupcmd.DoctorCmd,        // System health check
 		&statuscmd.StatusCmd,       // Node status
 		&dashboardcmd.DashboardCmd, // Interactive dashboard
+		forkcmd.Command(),          // Local Surfpool test network from a past slot
 		setidentitycmd.Command(),   // Admin RPC: set the running validator's identity
 	)
 }

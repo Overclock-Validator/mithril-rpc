@@ -1,0 +1,303 @@
+package forkcmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Overclock-Validator/mithril/pkg/features"
+	"github.com/gagliardetto/solana-go"
+	"github.com/stretchr/testify/require"
+)
+
+// TestMain doubles as the Surfpool the run tests start.
+func TestMain(m *testing.M) {
+	if os.Getenv("FORK_FAKE_SURFPOOL") != "" {
+		fakeSurfpool(os.Args[1:])
+		return
+	}
+	os.Exit(m.Run())
+}
+
+type rpcCall struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+func answer(w http.ResponseWriter, result any, err error) {
+	out := map[string]any{"jsonrpc": "2.0", "id": 1}
+	if err != nil {
+		out["error"] = map[string]any{"code": -32000, "message": err.Error()}
+	} else {
+		out["result"] = result
+	}
+	json.NewEncoder(w).Encode(out)
+}
+
+func acct(owner string, data []byte) *account {
+	return &account{Owner: owner, Data: []string{base64.StdEncoding.EncodeToString(data), "base64"}}
+}
+
+func clockData(slot uint64, unix int64) []byte {
+	data := make([]byte, 40)
+	binary.LittleEndian.PutUint64(data, slot)
+	binary.LittleEndian.PutUint64(data[32:], uint64(unix))
+	return data
+}
+
+// fakeSurfpool has the parts of Surfpool the launcher relies on: it starts at
+// the datasource's slot, closes a slot before a time travel, and keeps its own
+// programs until they are reset.
+func fakeSurfpool(args []string) {
+	flags := map[string]string{}
+	for i := 0; i < len(args)-1; i++ {
+		if strings.HasPrefix(args[i], "--") {
+			flags[args[i]] = args[i+1]
+		}
+	}
+	first := solana.PublicKey(features.AllFeatureGates[0].Address).String()
+	for i, arg := range args {
+		if strings.HasSuffix(arg, "feature") && args[i+1] != first {
+			fmt.Fprintf(os.Stderr, "Available features:\n  %s (a feature)\n\nUnknown feature: '%s'.\n", first, args[i+1])
+			os.Exit(2)
+		}
+	}
+	remote := &client{url: flags["--rpc-url"]}
+	ctx := context.Background()
+	var info epochInfo
+	if err := remote.call(ctx, "getEpochInfo", []any{}, &info); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(3)
+	}
+	var mu sync.Mutex
+	open, unix, reset := info.AbsoluteSlot+1, int64(1), map[string]bool{}
+	keep := os.Getenv("FORK_FAKE_SURFPOOL") == "keeps"
+	go func() {
+		for range time.Tick(20 * time.Millisecond) { // the clock runs until it is paused
+			mu.Lock()
+			if unix == 1 {
+				open++
+			}
+			mu.Unlock()
+		}
+	}()
+	go http.ListenAndServe("127.0.0.1:"+flags["--port"], http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var c rpcCall
+		json.NewDecoder(r.Body).Decode(&c)
+		mu.Lock()
+		defer mu.Unlock()
+		switch c.Method {
+		case "getEpochInfo":
+			answer(w, epochInfo{AbsoluteSlot: open}, nil)
+		case "surfnet_pauseClock":
+			unix = 2
+			answer(w, nil, nil)
+		case "surfnet_resetAccount":
+			var p []string
+			json.Unmarshal(c.Params, &p)
+			reset[p[0]] = true
+			answer(w, nil, nil)
+		case "surfnet_timeTravel":
+			var p []map[string]struct {
+				Slot      uint64
+				Timestamp int64
+			}
+			json.Unmarshal(c.Params, &p)
+			t := p[0]["absoluteSlotAt"]
+			if t.Slot < open {
+				answer(w, nil, fmt.Errorf("slot %d is behind %d", t.Slot, open))
+				return
+			}
+			open, unix = max(t.Slot, open+1), t.Timestamp/1000
+			answer(w, epochInfo{AbsoluteSlot: open}, nil)
+		case "getMultipleAccounts":
+			var p []json.RawMessage
+			json.Unmarshal(c.Params, &p)
+			var keys []string
+			json.Unmarshal(p[0], &keys)
+			got, err := remote.accounts(ctx, keys)
+			if err != nil {
+				answer(w, nil, err)
+				return
+			}
+			for i, key := range keys {
+				if key == clockSysvar {
+					got[i] = acct("Sysvar1111111111111111111111111111111111111", clockData(open, unix))
+				} else if got[i] != nil && (!reset[key] || keep) {
+					got[i].Data = []string{"b3du", "base64"}
+				}
+			}
+			answer(w, map[string]any{"value": got}, nil)
+		case "surfnet_resumeClock":
+			answer(w, nil, nil)
+		}
+	}))
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt)
+	<-stop
+}
+
+// fakeNode is a Mithril node pinned at slot 5000.
+func fakeNode(t *testing.T, slot uint64) *httptest.Server {
+	programData := solana.PublicKey{42}
+	tok := append([]byte{2, 0, 0, 0}, programData[:]...)
+	first := solana.PublicKey(features.AllFeatureGates[0].Address).String()
+	on := append([]byte{1}, binary.LittleEndian.AppendUint64(nil, 4000)...)
+	second := solana.PublicKey(features.AllFeatureGates[1].Address).String()
+	store := map[string]*account{
+		clockSysvar:          acct("Sysvar1111111111111111111111111111111111111", clockData(slot, 1700000000)),
+		bundledPrograms[0]:   acct(upgradeableOwner, tok),
+		programData.String(): acct(upgradeableOwner, []byte("cluster's token program")),
+		bundledPrograms[3]:   acct("BPFLoader2111111111111111111111111111111111", []byte("memo")),
+		first:                acct(featureProgram, on),
+		second:               acct(featureProgram, on),
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != fmt.Sprintf("/node/at/%d", slot) {
+			answer(w, nil, fmt.Errorf("no account history for %s", r.URL.Path))
+			return
+		}
+		var c rpcCall
+		json.NewDecoder(r.Body).Decode(&c)
+		switch c.Method {
+		case "getEpochInfo":
+			answer(w, epochInfo{AbsoluteSlot: slot, BlockHeight: 4500, SlotIndex: slot, SlotsInEpoch: 432000}, nil)
+		case "getMultipleAccounts":
+			var p []json.RawMessage
+			json.Unmarshal(c.Params, &p)
+			var keys []string
+			json.Unmarshal(p[0], &keys)
+			out := make([]*account, len(keys))
+			for i, k := range keys {
+				if a := store[k]; a != nil {
+					copied := *a
+					out[i] = &copied
+				}
+			}
+			answer(w, map[string]any{"value": out}, nil)
+		default:
+			answer(w, nil, fmt.Errorf("method %s", c.Method))
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// lockedLog is written by the launcher and by the child's output copier.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func freePort(t *testing.T) uint16 {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	return uint16(l.Addr().(*net.TCPAddr).Port)
+}
+
+func TestFork(t *testing.T) {
+	self, err := os.Executable()
+	require.NoError(t, err)
+	t.Setenv("FORK_FAKE_SURFPOOL", "1")
+	node := fakeNode(t, 5000)
+	for _, tc := range []struct {
+		open, wantOpen uint64
+		unix, wantUnix int64
+	}{{0, 5001, 0, 1700000000}, {5007, 5007, 1600000000, 1600000000}} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var log lockedLog
+		opts := options{rpc: node.URL + "/node", slot: 5000, open: tc.open, unixTime: tc.unix, port: freePort(t), surfpool: self,
+			stdout: io.Discard, stderr: &log, startTimeout: 10 * time.Second}
+		ran := false
+		opts.ready = func() {
+			ran = true
+			local := &client{url: fmt.Sprintf("http://127.0.0.1:%d", opts.port)}
+			found, err := local.accounts(ctx, []string{clockSysvar})
+			if err == nil {
+				data, _ := found[0].bytes()
+				slot, unix, _ := clockTime(data)
+				fmt.Fprint(&log, "clock ", slot, " ", unix)
+			}
+			cancel()
+		}
+		require.NoError(t, run(ctx, opts), log.String())
+		require.True(t, ran)
+		require.Contains(t, log.String(), fmt.Sprint("clock ", tc.wantOpen, " ", tc.wantUnix))
+		require.Contains(t, log.String(), ", 1 features active")
+		require.Contains(t, log.String(), "does not know 1 features active at the slot")
+	}
+}
+
+func TestForkRefuses(t *testing.T) {
+	self, err := os.Executable()
+	require.NoError(t, err)
+	node := fakeNode(t, 5000)
+	run1 := func(change func(*options)) error {
+		opts := options{rpc: node.URL + "/node", slot: 5000, port: freePort(t), surfpool: self, stdout: io.Discard, stderr: io.Discard, startTimeout: 10 * time.Second}
+		change(&opts)
+		return run(t.Context(), opts)
+	}
+	require.ErrorContains(t, run1(func(o *options) { o.slot = 4999 }), "cannot serve slot 4999")
+	require.ErrorContains(t, run1(func(o *options) { o.open = 5000 }), "must be after")
+	require.ErrorContains(t, run1(func(o *options) { o.open = 432000 }), "next epoch")
+	require.ErrorContains(t, run1(func(o *options) { o.rpc = "ftp://x" }), "http or https")
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer taken.Close()
+	require.ErrorContains(t, run1(func(o *options) { o.port = uint16(taken.Addr().(*net.TCPAddr).Port) }), "in use")
+	// A Surfpool that does not take the fork's programs is not a fork.
+	t.Setenv("FORK_FAKE_SURFPOOL", "keeps")
+	require.ErrorContains(t, run1(func(*options) {}), "its own copy")
+	// An error names no URL: it may hold a key.
+	err = run1(func(o *options) { o.rpc = "http://127.0.0.1:1/secret-key" })
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret-key")
+}
+
+func TestStartInfo(t *testing.T) {
+	got := startInfo(epochInfo{AbsoluteSlot: 5000, BlockHeight: 4500, SlotIndex: 3000, Epoch: 7}, 256)
+	require.Equal(t, epochInfo{AbsoluteSlot: 4744, BlockHeight: 4500, SlotIndex: 2744, Epoch: 7}, got)
+	got = startInfo(epochInfo{AbsoluteSlot: 5000, BlockHeight: 4500, SlotIndex: 10, Epoch: 7}, 256)
+	require.Equal(t, epochInfo{AbsoluteSlot: 4990, BlockHeight: 4500, Epoch: 7}, got)
+}
+
+func TestFeatureActive(t *testing.T) {
+	at := func(b ...byte) *account { return acct(featureProgram, b) }
+	for _, tc := range []struct {
+		a    *account
+		want bool
+	}{
+		{nil, false}, {at(0), false}, {at(1, 9, 0, 0, 0, 0, 0, 0, 0), true}, {at(1, 11, 0, 0, 0, 0, 0, 0, 0), false},
+		{acct("11111111111111111111111111111111", []byte{1, 9, 0, 0, 0, 0, 0, 0, 0}), false},
+	} {
+		got, err := featureActive(tc.a, 10)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+}
