@@ -29,6 +29,14 @@ func (f fakeTransactionReplayer) ReplayBlock(context.Context, uint64) (*replay.B
 	return nil, replay.ErrSlotNotCheckpointed
 }
 
+func (f fakeTransactionReplayer) BlockDependencies(context.Context, uint64) (*replay.BlockDependencies, error) {
+	return nil, replay.ErrSlotNotCheckpointed
+}
+
+func (f fakeTransactionReplayer) ReplayBlockTransaction(context.Context, uint64, int, int) (*replay.TransactionReplay, error) {
+	return nil, replay.ErrSlotNotCheckpointed
+}
+
 func (f fakeTransactionReplayer) BankAt(context.Context, uint64) (*replay.HistoryBank, error) {
 	return nil, replay.ErrSlotNotCheckpointed
 }

@@ -54,6 +54,8 @@ type rpcMethods interface {
 	GetInflationReward(context.Context, jsonrpc.RawParams) ([]*InflationRewardResp, error)
 	GetHealth(context.Context, jsonrpc.RawParams) (string, error)
 	GetHistoryCoverage(context.Context, jsonrpc.RawParams) (HistoryCoverageResp, error)
+	GetBlockDependencies(context.Context, jsonrpc.RawParams) (*BlockDependenciesResp, error)
+	ReplayBlockTransaction(context.Context, jsonrpc.RawParams) (*ReplayBlockTransactionResp, error)
 	GetIdentity(context.Context, jsonrpc.RawParams) (GetIdentityResp, error)
 	GetLatestBlockhash(context.Context, jsonrpc.RawParams) (GetLatestBlockhashResp, error)
 	GetLeaderSchedule(context.Context, jsonrpc.RawParams) (map[string][]uint64, error)
@@ -180,6 +182,8 @@ var supportedRPCMethods = map[string]struct{}{
 	"getInflationGovernor":              {},
 	"getInflationRate":                  {},
 	"getBlockCommitment":                {},
+	"getBlockDependencies":              {},
+	"replayBlockTransaction":            {},
 	"getMaxShredInsertSlot":             {},
 	"getMaxRetransmitSlot":              {},
 	"getHighestSnapshotSlot":            {},

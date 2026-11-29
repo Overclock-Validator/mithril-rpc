@@ -74,6 +74,11 @@ type TransactionReplayer interface {
 	// BankAt rebuilds the bank after the folded block at a slot, for
 	// simulating on past state.
 	BankAt(ctx context.Context, slot uint64) (*replay.HistoryBank, error)
+	// BlockDependencies lists a folded block's transactions and what each
+	// changed, without executing; ReplayBlockTransaction executes one of them
+	// with the earlier ones it depends on.
+	BlockDependencies(ctx context.Context, slot uint64) (*replay.BlockDependencies, error)
+	ReplayBlockTransaction(ctx context.Context, slot uint64, index int, maxData int) (*replay.TransactionReplay, error)
 }
 
 // InitTransactionReplayer makes getTransaction answer by replay when the node
