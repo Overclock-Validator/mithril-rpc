@@ -152,7 +152,7 @@ func fakeSurfpool(args []string) {
 				return
 			}
 			for i, key := range keys {
-				names := map[string]string{clockSysvar: "clock", slotHashesSysvar: "slotHashes", blockhashSysvar: "recentBlockhashes"}
+				names := map[string]string{clockSysvar: "clock", slotHashesSysvar: "slotHashes", blockhashSysvar: "recentBlockhashes", stakeHistorySysvar: "stakeHistory"}
 				if opening != nil && names[key] != "" {
 					got[i].Data = []string{opening[names[key]], "base64"}
 				} else if key == clockSysvar {
@@ -207,7 +207,7 @@ func TestForkWithRecordedSysvars(t *testing.T) {
 		}
 		require.NoError(t, run(ctx, opts), log.String())
 		require.Equal(t, tc.recorded, strings.Contains(log.String(), "the cluster's recent hashes"))
-		require.Len(t, got, 3)
+		require.Len(t, got, len(recordedSysvars))
 		data, err := got[0].bytes()
 		require.NoError(t, err)
 		slot, unix, err := clockTime(data)
@@ -222,6 +222,10 @@ func TestForkWithRecordedSysvars(t *testing.T) {
 			require.Equal(t, uint64(5000), sh[0].Slot) // the forked block's own hash
 			require.Equal(t, [32]byte(solana.Hash{77}), [32]byte(sh[0].Hash))
 			require.Equal(t, uint64(4998), sh[1].Slot)
+			data, err = got[5].bytes()
+			require.NoError(t, err)
+			require.Equal(t, "stake history", string(data))
+			require.Nil(t, got[3])
 		}
 	}
 }
@@ -237,6 +241,7 @@ func fakeNode(t *testing.T, slot uint64) *httptest.Server {
 		clockSysvar:          acct("Sysvar1111111111111111111111111111111111111", clockData(slot, 1700000000)),
 		slotHashesSysvar:     acct("Sysvar1111111111111111111111111111111111111", slotHashesOf(4998, 4995)),
 		blockhashSysvar:      acct("Sysvar1111111111111111111111111111111111111", []byte("recent blockhashes")),
+		stakeHistorySysvar:   acct("Sysvar1111111111111111111111111111111111111", []byte("stake history")),
 		bundledPrograms[0]:   acct(upgradeableOwner, tok),
 		programData.String(): acct(upgradeableOwner, []byte("cluster's token program")),
 		bundledPrograms[3]:   acct("BPFLoader2111111111111111111111111111111111", []byte("memo")),

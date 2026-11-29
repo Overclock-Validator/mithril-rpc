@@ -31,11 +31,14 @@ import (
 )
 
 const (
-	clockSysvar      = "SysvarC1ock11111111111111111111111111111111"
-	slotHashesSysvar = "SysvarS1otHashes111111111111111111111111111"
-	blockhashSysvar  = "SysvarRecentB1ockHashes11111111111111111111"
-	featureProgram   = "Feature111111111111111111111111111111111111"
-	upgradeableOwner = "BPFLoaderUpgradeab1e11111111111111111111111"
+	clockSysvar        = "SysvarC1ock11111111111111111111111111111111"
+	slotHashesSysvar   = "SysvarS1otHashes111111111111111111111111111"
+	blockhashSysvar    = "SysvarRecentB1ockHashes11111111111111111111"
+	epochRewardsSysvar = "SysvarEpochRewards1111111111111111111111111"
+	slotHistorySysvar  = "SysvarS1otHistory11111111111111111111111111"
+	stakeHistorySysvar = "SysvarStakeHistory1111111111111111111111111"
+	featureProgram     = "Feature111111111111111111111111111111111111"
+	upgradeableOwner   = "BPFLoaderUpgradeab1e11111111111111111111111"
 
 	// startLead is how many slots before the pinned one Surfpool starts, so
 	// that the slots it closes before the fork is ready stay behind it.
@@ -598,8 +601,11 @@ func run(ctx context.Context, opts options) error {
 }
 
 // recordedSysvars are the sysvars a Surfpool that takes --bank-sysvars opens
-// with.
-var recordedSysvars = []string{clockSysvar, slotHashesSysvar, blockhashSysvar}
+// with. A cluster may lack the last three.
+var recordedSysvars = []string{clockSysvar, slotHashesSysvar, blockhashSysvar, epochRewardsSysvar, slotHistorySysvar, stakeHistorySysvar}
+
+// sysvarFields are the names of recordedSysvars in the --bank-sysvars file.
+var sysvarFields = []string{"clock", "slotHashes", "recentBlockhashes", "epochRewards", "slotHistory", "stakeHistory"}
 
 // takesBankSysvars reports whether this Surfpool has --bank-sysvars.
 func takesBankSysvars(ctx context.Context, program string) bool {
@@ -649,9 +655,24 @@ func bankSysvars(ctx context.Context, node, previous *client, slot, open uint64,
 	want := []string{
 		base64.StdEncoding.EncodeToString(clock),
 		base64.StdEncoding.EncodeToString(slotHashes.MustMarshal()),
-		accts[1].Data[0],
 	}
-	parts := map[string]string{"clock": want[0], "slotHashes": want[1], "recentBlockhashes": want[2]}
+	for _, acct := range accts[1:] {
+		if acct == nil {
+			want = append(want, "")
+			continue
+		}
+		data, err := acct.bytes()
+		if err != nil {
+			return nil, nil, err
+		}
+		want = append(want, base64.StdEncoding.EncodeToString(data))
+	}
+	parts := map[string]string{}
+	for i, field := range sysvarFields {
+		if want[i] != "" {
+			parts[field] = want[i]
+		}
+	}
 	if older != "" {
 		parts["olderBlockhash"] = older
 	}
@@ -722,7 +743,16 @@ func prepare(ctx context.Context, local, node *client, opts options, open uint64
 			return err
 		}
 		for i, key := range recordedSysvars {
-			if got[i] == nil || len(got[i].Data) == 0 || got[i].Data[0] != opts.recorded[i] {
+			if opts.recorded[i] == "" {
+				continue
+			}
+			var data []byte
+			if got[i] != nil {
+				if data, err = got[i].bytes(); err != nil {
+					return err
+				}
+			}
+			if base64.StdEncoding.EncodeToString(data) != opts.recorded[i] {
 				return fmt.Errorf("Surfpool did not open with the cluster's %s", key)
 			}
 		}
