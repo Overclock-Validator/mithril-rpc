@@ -2534,7 +2534,7 @@ func ReplayBlocks(
 	applyPromotionBookkeeping := func(promotedThrough uint64, rootedCtx *state.ResumeContext) {
 		mithrilState.LastRootedSlot = promotedThrough
 		mithrilState.LastRootedBankhash = rootedCtx.Bankhash
-		mithrilState.LastRootedContext = rootedCtx
+		mithrilState.UpdateForQueries(func() { mithrilState.LastRootedContext = rootedCtx })
 		if historyPublisher != nil {
 			if err := historyPublisher.SetRootedBlockHistorySlot(promotedThrough); err != nil {
 				mlog.Log.Errorf("block history retention after rooted slot %d: %v", promotedThrough, err)
@@ -3782,12 +3782,16 @@ func ReplayBlocks(
 			// the manifest-recovery design. Once per epoch; atomic tmp+rename.
 			if mithrilState != nil {
 				if all := serializeAllEpochStakes(); len(all) > 0 {
-					if mithrilState.ComputedEpochStakes == nil {
-						mithrilState.ComputedEpochStakes = make(map[uint64]string, len(all))
+					// A copy with the new stakes, swapped in: a query may be
+					// reading the map.
+					computed := make(map[uint64]string, len(mithrilState.ComputedEpochStakes)+len(all))
+					for e, b := range mithrilState.ComputedEpochStakes {
+						computed[e] = b
 					}
 					for e, b := range all {
-						mithrilState.ComputedEpochStakes[e] = string(b)
+						computed[e] = string(b)
 					}
+					mithrilState.UpdateForQueries(func() { mithrilState.ComputedEpochStakes = computed })
 					if serr := mithrilState.Save(acctsDbPath); serr != nil {
 						mlog.Log.Errorf("failed to persist epoch %d stakes at the boundary (crash before next save would force re-bootstrap): %v", currentEpoch, serr)
 					}
@@ -4101,7 +4105,7 @@ func ReplayBlocks(
 		// Clear ManifestEpochStakes after first replayed slot past snapshot
 		// This frees memory and ensures we don't use stale manifest data on restart
 		if block.Slot > mithrilState.SnapshotSlot && len(mithrilState.ManifestEpochStakes) > 0 {
-			mithrilState.ClearManifestEpochStakes()
+			mithrilState.RetireManifestEpochStakes(serializeAllEpochStakes())
 			mlog.Log.Debugf("cleared manifest_epoch_stakes after replaying past snapshot slot")
 		}
 

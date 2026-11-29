@@ -75,6 +75,11 @@ func ReadSpooledSlot(slot uint64, dir string, more ...string) ([][]byte, error) 
 		if kerr == nil || !errors.Is(kerr, fs.ErrNotExist) {
 			return kept, kerr
 		}
+		// Or its compact form: data shreds only (turbine.BlockCompactor).
+		kept, kerr = turbine.ReadCompactSlotFile(filepath.Join(other, turbine.CompactFileName(slot)))
+		if kerr == nil || !errors.Is(kerr, fs.ErrNotExist) {
+			return kept, kerr
+		}
 	}
 	return nil, err
 }

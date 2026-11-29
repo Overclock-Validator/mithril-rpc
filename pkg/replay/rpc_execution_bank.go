@@ -220,29 +220,38 @@ func rpcExecutionRootMatches(db *accountsdb.AccountsDb, slot uint64) bool {
 func rpcExecutionStakes(s *state.MithrilState, resume *ResumeState, slot, epoch, snapshotEpoch uint64) (epochstakes.Snapshot, error) {
 	key := safemath.SaturatingAddU64(epoch, 1)
 	var data []byte
-	persisted := false
-	if rooted := s.LastRootedContext; rooted != nil {
-		if resume != nil && resume.ParentSlot == slot && len(resume.ComputedEpochStakes) != 0 {
-			data = resume.ComputedEpochStakes[key]
-			persisted = true
-		} else if len(s.ComputedEpochStakes) != 0 {
-			data = []byte(s.ComputedEpochStakes[key])
-			persisted = true
-		} else if epoch > snapshotEpoch {
-			return epochstakes.Snapshot{}, fmt.Errorf("rooted execution epoch %d has no persisted stake generation %d", epoch, key)
-		}
-	}
-	if !persisted {
-		seeds, _, err := prepareManifestEpochStakesForRuntime(s, epoch, snapshotEpoch)
-		if err != nil {
-			return epochstakes.Snapshot{}, err
-		}
-		for _, seed := range seeds {
-			if seed.runtimeEpoch == key {
-				data = seed.data
-				break
+	var failed error
+	// The node's replay changes these fields while a query reads them.
+	s.ReadForQueries(func() {
+		persisted := false
+		if rooted := s.LastRootedContext; rooted != nil {
+			if resume != nil && resume.ParentSlot == slot && len(resume.ComputedEpochStakes) != 0 {
+				data = resume.ComputedEpochStakes[key]
+				persisted = true
+			} else if len(s.ComputedEpochStakes) != 0 {
+				data = []byte(s.ComputedEpochStakes[key])
+				persisted = true
+			} else if epoch > snapshotEpoch {
+				failed = fmt.Errorf("rooted execution epoch %d has no persisted stake generation %d", epoch, key)
+				return
 			}
 		}
+		if !persisted {
+			seeds, _, err := prepareManifestEpochStakesForRuntime(s, epoch, snapshotEpoch)
+			if err != nil {
+				failed = err
+				return
+			}
+			for _, seed := range seeds {
+				if seed.runtimeEpoch == key {
+					data = seed.data
+					break
+				}
+			}
+		}
+	})
+	if failed != nil {
+		return epochstakes.Snapshot{}, failed
 	}
 	cache := epochstakes.NewEpochStakesCache()
 	loaded, err := cache.DeserializeAndLoadEpoch(data)

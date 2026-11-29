@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/DataDog/zstd"
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	"github.com/Overclock-Validator/mithril/pkg/bankview"
 	"github.com/Overclock-Validator/mithril/pkg/safemath"
 	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
+	"github.com/klauspost/compress/zstd"
 	"github.com/mr-tron/base58"
 )
 
@@ -275,12 +275,7 @@ func encodeAcctDataWithConfig(data []byte, config *GetAccountInfoConfig) (interf
 			{
 				encodingTypeStr = "base64+zstd"
 				acctData := extractRequestedAcctData(data, length, offset)
-				compressedBytes, err := zstd.Compress(nil, acctData)
-				if err != nil {
-					encodingTypeStr = "base64"
-					compressedBytes = acctData
-				}
-				dataStr = base64.StdEncoding.EncodeToString(compressedBytes)
+				dataStr = base64.StdEncoding.EncodeToString(accountDataZstd.EncodeAll(acctData, nil))
 			}
 		}
 
@@ -333,3 +328,14 @@ func parseGetAccountInfoConfMap(params []interface{}) (*GetAccountInfoConfig, er
 	}
 	return parseAccountConfig(raw, nil)
 }
+
+// accountDataZstd compresses account data for the base64+zstd encoding: the
+// pure-Go zstd the rest of the node uses, at its default level. One encoder
+// serves every request; EncodeAll may be called concurrently.
+var accountDataZstd = func() *zstd.Encoder {
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		panic(fmt.Sprintf("zstd encoder: %v", err)) // only for invalid options
+	}
+	return encoder
+}()

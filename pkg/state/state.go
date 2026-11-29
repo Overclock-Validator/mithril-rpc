@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -637,10 +638,12 @@ func (s *MithrilState) UpdateOnShutdown(accountsDbDir string, slot uint64, bankh
 
 		// EpochStakes - convert []byte values to string for JSON storage
 		if len(ctx.ComputedEpochStakes) > 0 {
-			s.ComputedEpochStakes = make(map[uint64]string, len(ctx.ComputedEpochStakes))
+			// Built aside and swapped in: a query may be reading the map.
+			computed := make(map[uint64]string, len(ctx.ComputedEpochStakes))
 			for epoch, data := range ctx.ComputedEpochStakes {
-				s.ComputedEpochStakes[epoch] = string(data)
+				computed[epoch] = string(data)
 			}
+			s.UpdateForQueries(func() { s.ComputedEpochStakes = computed })
 		}
 
 		// Also update legacy fields for backwards compatibility
@@ -660,10 +663,51 @@ func (s *MithrilState) HasResumeData() bool {
 	return s != nil && s.LastSlot > 0 && s.LastAcctsLtHash != ""
 }
 
+// queryMu orders the node's replay, which changes the epoch stakes and the
+// rooted context as it runs, with RPC queries that build a bank from them on
+// other goroutines. MithrilState has no lock of its own; this one covers only
+// those fields (LastRootedContext, ComputedEpochStakes, ManifestEpochStakes).
+var queryMu sync.RWMutex
+
+// UpdateForQueries runs fn, which changes fields RPC queries read, with those
+// queries held off.
+func (s *MithrilState) UpdateForQueries(fn func()) {
+	queryMu.Lock()
+	defer queryMu.Unlock()
+	fn()
+}
+
+// ReadForQueries runs fn, which reads fields the node's replay changes, with
+// those changes held off. fn must not keep the maps it reads.
+func (s *MithrilState) ReadForQueries(fn func()) {
+	queryMu.RLock()
+	defer queryMu.RUnlock()
+	fn()
+}
+
 // ClearManifestEpochStakes removes the manifest epoch stakes after they're no longer needed.
 // This should be called after the first slot is replayed past the snapshot slot.
 func (s *MithrilState) ClearManifestEpochStakes() {
-	s.ManifestEpochStakes = nil
+	s.UpdateForQueries(func() { s.ManifestEpochStakes = nil })
+}
+
+// RetireManifestEpochStakes is ClearManifestEpochStakes for a running node:
+// the stakes the manifest seeded, as the node now holds them (serialized by
+// epoch), take the manifest's place first, unless computed stakes are already
+// there. Without this a node fresh from a snapshot holds no epoch stakes in
+// its state until the next epoch boundary or shutdown, and an RPC query that
+// builds a bank from the state fails for the rest of the epoch.
+func (s *MithrilState) RetireManifestEpochStakes(current map[uint64][]byte) {
+	s.UpdateForQueries(func() {
+		if len(s.ComputedEpochStakes) == 0 && len(current) > 0 {
+			computed := make(map[uint64]string, len(current))
+			for epoch, data := range current {
+				computed[epoch] = string(data)
+			}
+			s.ComputedEpochStakes = computed
+		}
+		s.ManifestEpochStakes = nil
+	})
 }
 
 // getWriterCommit returns the writer commit, preferring the new field but falling back to legacy.

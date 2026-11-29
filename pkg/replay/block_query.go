@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"sync"
 	"time"
 
@@ -42,6 +43,10 @@ type BlockReplay struct {
 	// BlockTime is the block's clock; nil when it could not be read.
 	BlockTime  *int64
 	Signatures []solana.Signature
+	// SignaturesMissing is set on a header (BlockHeader) whose block's
+	// shreds the node no longer holds: everything else is answered from
+	// account history, the signatures cannot be.
+	SignaturesMissing bool
 
 	// Executed is set when the block was run; Rewards and Records are filled
 	// only then. Records are in block order, one per transaction.
@@ -185,16 +190,26 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
 	}
-	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
-	if err != nil {
+	// The header itself is all in account history. Only the list of
+	// signatures needs the block's shreds, which the node may no longer
+	// hold: the header is still answered, marked as lacking them.
+	var signatures []solana.Signature
+	signaturesMissing := false
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		signaturesMissing = true
+	case err != nil:
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
-	}
-	block, err := turbine.BlockFromSpooledPackets(slot, packets)
-	if err != nil {
-		return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
-	}
-	if block.Blockhash != target.Blockhash {
-		return nil, fmt.Errorf("%w: the spooled block at slot %d is not the folded one", errHistoryCannotAnswer, slot)
+	default:
+		block, err := turbine.BlockFromSpooledPackets(slot, packets)
+		if err != nil {
+			return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
+		}
+		if block.Blockhash != target.Blockhash {
+			return nil, fmt.Errorf("%w: the spooled block at slot %d is not the folded one", errHistoryCannotAnswer, slot)
+		}
+		signatures = blockSignatures(block)
 	}
 	source := &historyAccounts{store: store, view: view}
 	clock, err := source.at(ctx, slot, []solana.PublicKey{sealevel.SysvarClockAddr})
@@ -204,7 +219,7 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) 
 	return &BlockReplay{
 		Slot: slot, ParentSlot: target.Parent, BlockHeight: target.BlockHeight,
 		Blockhash: target.Blockhash, PreviousBlockhash: parent.Blockhash,
-		BlockTime: clockTimeAt(clock[0], slot), Signatures: blockSignatures(block), FromHistory: true,
+		BlockTime: clockTimeAt(clock[0], slot), Signatures: signatures, SignaturesMissing: signaturesMissing, FromHistory: true,
 	}, nil
 }
 
@@ -237,7 +252,9 @@ func (q *CheckpointQuerier) ReplayBlock(ctx context.Context, slot uint64) (*Bloc
 			return nil, err
 		}
 		q.historyDeclined.Add(1)
-		if !errors.Is(err, errHistoryCannotAnswer) {
+		// A block whose shreds are gone was not answered differently: it
+		// was not answered.
+		if !errors.Is(err, errHistoryCannotAnswer) && !errors.Is(err, fs.ErrNotExist) {
 			q.historyDisagreed.Add(1)
 			q.lastHistoryDisagreement.Store(fmt.Sprintf("block %d: %v", slot, err))
 		}

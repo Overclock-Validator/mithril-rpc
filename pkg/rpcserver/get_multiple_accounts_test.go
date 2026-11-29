@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DataDog/zstd"
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
@@ -25,6 +24,7 @@ import (
 	alt "github.com/gagliardetto/solana-go/programs/address-lookup-table"
 	"github.com/gagliardetto/solana-go/rpc"
 	"github.com/gorilla/websocket"
+	"github.com/klauspost/compress/zstd"
 	"github.com/mr-tron/base58"
 	"github.com/stretchr/testify/require"
 )
@@ -151,7 +151,11 @@ func TestGetMultipleAccountsEncodingsAndExactConfig(t *testing.T) {
 			}
 			require.NoError(t, err)
 			if encoding == "base64+zstd" {
-				decoded, err = zstd.Decompress(nil, decoded)
+				var reader *zstd.Decoder
+				reader, err = zstd.NewReader(nil)
+				require.NoError(t, err)
+				decoded, err = reader.DecodeAll(decoded, nil)
+				reader.Close()
 				require.NoError(t, err)
 			}
 			require.Equal(t, acct.Data[1:], decoded)

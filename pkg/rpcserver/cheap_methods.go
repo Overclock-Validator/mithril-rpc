@@ -79,7 +79,7 @@ func (rpcServer *RpcServer) GetSlotLeaders(ctx context.Context, p jsonrpc.RawPar
 		return nil, &InvalidParamsError{Message: "getSlotLeaders requires a start slot and a limit"}
 	}
 	var start, limit uint64
-	if json.Unmarshal(params[0], &start) != nil || json.Unmarshal(params[1], &limit) != nil {
+	if !decodeUint64Param(params[0], &start) || !decodeUint64Param(params[1], &limit) {
 		return nil, &InvalidParamsError{Message: "invalid start slot or limit"}
 	}
 	if limit > maxSlotLeaders {
@@ -103,7 +103,7 @@ func (rpcServer *RpcServer) GetBlockTime(ctx context.Context, p jsonrpc.RawParam
 		return nil, &InvalidParamsError{Message: "getBlockTime requires a slot"}
 	}
 	var slot uint64
-	if json.Unmarshal(params[0], &slot) != nil {
+	if !decodeUint64Param(params[0], &slot) {
 		return nil, &InvalidParamsError{Message: "invalid slot"}
 	}
 	rpcServer.historyRecoveryMu.RLock()
@@ -136,7 +136,7 @@ func (server *RpcServer) GetBlocksWithLimit(ctx context.Context, p jsonrpc.RawPa
 		return nil, &InvalidParamsError{Message: "getBlocksWithLimit requires a start slot, a limit and optional config"}
 	}
 	var start, limit uint64
-	if json.Unmarshal(params[0], &start) != nil || json.Unmarshal(params[1], &limit) != nil {
+	if !decodeUint64Param(params[0], &start) || !decodeUint64Param(params[1], &limit) {
 		return nil, &InvalidParamsError{Message: "invalid start slot or limit"}
 	}
 	if limit > blockhistory.MaxBlocksRange {
@@ -293,7 +293,7 @@ func (rpcServer *RpcServer) GetBlockCommitment(ctx context.Context, p jsonrpc.Ra
 		return GetBlockCommitmentResp{}, &InvalidParamsError{Message: "getBlockCommitment requires a slot"}
 	}
 	var slot uint64
-	if json.Unmarshal(params[0], &slot) != nil {
+	if !decodeUint64Param(params[0], &slot) {
 		return GetBlockCommitmentResp{}, &InvalidParamsError{Message: "invalid slot"}
 	}
 	view, err := rpcServer.currentView(ctx, commitmentConfig{level: bankview.Finalized})
@@ -412,4 +412,16 @@ func noParams(method string, p jsonrpc.RawParams) error {
 		return &InvalidParamsError{Message: method + " takes no parameters"}
 	}
 	return nil
+}
+
+// decodeUint64Param decodes a required unsigned integer parameter. JSON null
+// decodes into an integer as zero without an error, which would turn a
+// missing slot into slot 0: it is refused.
+func decodeUint64Param(raw json.RawMessage, into *uint64) bool {
+	var value *uint64
+	if json.Unmarshal(raw, &value) != nil || value == nil {
+		return false
+	}
+	*into = *value
+	return true
 }

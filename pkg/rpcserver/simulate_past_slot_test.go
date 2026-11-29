@@ -131,6 +131,23 @@ func TestSimulationRunsOnPastSlotWithOverrides(t *testing.T) {
 	require.Empty(t, failure)
 	require.NotNil(t, broke.Value.Err)
 
+	// Data on an account that does not exist then, without lamports, would
+	// be dropped: refused instead. With lamports the account is created.
+	ghost := solana.PublicKey{99}
+	_, failure = call(map[string]any{"slot": 100, "accountOverrides": map[string]any{
+		ghost.String(): map[string]any{"data": base64.StdEncoding.EncodeToString([]byte{1, 2, 3})},
+	}, "accounts": map[string]any{"addresses": []string{ghost.String()}, "encoding": "base64"}})
+	require.Contains(t, failure, "does not exist at that slot")
+	require.Contains(t, failure, "-32602")
+	made, failure := call(map[string]any{"slot": 100, "accountOverrides": map[string]any{
+		ghost.String(): map[string]any{"lamports": 1_000_000, "data": base64.StdEncoding.EncodeToString([]byte{1, 2, 3})},
+	}, "accounts": map[string]any{"addresses": []string{ghost.String()}, "encoding": "base64"}})
+	require.Empty(t, failure)
+	require.Nil(t, made.Value.Err)
+	require.EqualValues(t, 1_000_000, (*made.Value.Accounts)[0].Lamports)
+	_, failure = call(map[string]any{"slot": 100, "accountOverrides": map[string]any{solana.PublicKey(sealevel.SysvarInstructionsAddr).String(): map[string]any{"lamports": 5}}})
+	require.Contains(t, failure, "cannot replace the sysvar")
+
 	// A slot history does not hold, and misuse of the options.
 	_, failure = call(map[string]any{"slot": 99})
 	require.NotEmpty(t, failure)

@@ -273,6 +273,11 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 	}
 	switch config.details {
 	case "signatures":
+		if block.SignaturesMissing {
+			// The header is in account history; the signatures were in
+			// shreds this node no longer holds.
+			return GetBlockResp{}, &BlockNotAvailableError{Slot: slot}
+		}
 		response.Signatures = make([]string, len(block.Signatures))
 		for i, signature := range block.Signatures {
 			response.Signatures[i] = signature.String()

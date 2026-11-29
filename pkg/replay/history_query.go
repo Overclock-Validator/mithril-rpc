@@ -10,6 +10,7 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
+	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/history"
@@ -186,6 +187,28 @@ func (q *CheckpointQuerier) epochFeatureAccounts(ctx context.Context, source *hi
 	return q.featureKeys, loaded, nil
 }
 
+// forgetUnsettledFeatures drops from the preloaded accounts every feature
+// gate account that is not an activated feature. The feature accounts are
+// read once per epoch, at whichever slot was asked first, which is right for
+// building the bank: a feature activates only at an epoch boundary, so the
+// active set is the same all epoch. As account state it is right only for
+// the activated ones, which no longer change. A gate that is absent or
+// pending can be created or funded in the middle of the epoch, so a
+// transaction that touches one must read it as of its own slot, not as of the
+// slot another query happened to ask about.
+func (t *checkpointTail) forgetUnsettledFeatures(keys []solana.PublicKey, loaded []*accounts.Account) {
+	for i, key := range keys {
+		acct := loaded[i]
+		if acct != nil && acct.Lamports != 0 && acct.Owner == addresses.FeatureAddr {
+			var feature features.FeatureAcct
+			if feature.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)) == nil && feature.ActivatedAt != nil {
+				continue
+			}
+		}
+		delete(t.preloaded, key)
+	}
+}
+
 // blockhashQueueAfter extends the recent blockhash queue of a chunk's last
 // block by the folded blocks after it (newest first, as the queue is), and
 // returns it with the blockhash last pushed out of it.
@@ -282,6 +305,7 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 	if !bytes.Equal(replay.parent.Blockhash[:], at.Blockhash[:]) {
 		return nil, fmt.Errorf("%w: rebuilt bank at slot %d has another blockhash", errHistoryCannotAnswer, at.Slot)
 	}
+	tail.forgetUnsettledFeatures(featureKeys, featureAccounts)
 	return replay, nil
 }
 
@@ -329,7 +353,7 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 	}
 
 	lap(&parts.Records, &mark)
-	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}

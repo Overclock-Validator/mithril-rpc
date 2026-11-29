@@ -138,16 +138,19 @@ type RpcServer struct {
 	transactionReplayer TransactionReplayer
 	// multipleAccountsMiB is the operator's getMultipleAccounts data limit
 	// (see SetMultipleAccountsDataLimit).
-	multipleAccountsMiB         int
-	historyRecorderStatus       func() (bool, string)
-	historyWatched              atomic.Int64
-	transactionHistoryReads     chan struct{}
-	transactionHistoryResponses chan struct{}
-	queryResponses              chan struct{}
-	resultCache                 *txstatus.ResultCache
-	lifecycleMu                 sync.Mutex
-	lifecycle                   *rpcServerLifecycle
-	lifecycleStopped            bool
+	multipleAccountsMiB int
+	// maxRequestMiB and maxBatchCalls are the operator's request limits
+	// (see SetRequestLimits).
+	maxRequestMiB, maxBatchCalls int
+	historyRecorderStatus        func() (bool, string)
+	historyWatched               atomic.Int64
+	transactionHistoryReads      chan struct{}
+	transactionHistoryResponses  chan struct{}
+	queryResponses               chan struct{}
+	resultCache                  *txstatus.ResultCache
+	lifecycleMu                  sync.Mutex
+	lifecycle                    *rpcServerLifecycle
+	lifecycleStopped             bool
 
 	leaderTPUCacheMu         sync.RWMutex
 	leaderTPUByIdentity      map[solana.PublicKey]tpuEndpoint
@@ -612,6 +615,9 @@ func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limitBodyTime(w, r)
+	if rpcServer.limitRequest(w, r) {
+		return
+	}
 	r, ok := pinRequest(w, r)
 	if !ok || quietNonRPCProbe(w, r) || writeQuietRPCProbeError(w, r) {
 		return

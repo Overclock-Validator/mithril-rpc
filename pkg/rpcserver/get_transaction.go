@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/filecoin-project/go-jsonrpc"
@@ -99,13 +100,13 @@ func (server *RpcServer) replayedTransaction(ctx context.Context, signature sola
 		}
 		// Not a "not found": the index is incomplete, a candidate block
 		// could not be read, or the replay could not start.
-		return nil, fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, err)
+		return nil, replayUnavailable(err)
 	}
 	if result == nil {
 		return nil, nil
 	}
 	if result.RecordErr != nil {
-		return nil, fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, result.RecordErr)
+		return nil, replayUnavailable(result.RecordErr)
 	}
 	transaction, err := encodeHistoryTransaction(result.Record, config.encoding, config.maxVersion)
 	if err != nil {
@@ -268,6 +269,14 @@ func (server *RpcServer) selectTransactionHistoryRef(refs []transactionhistory.R
 		return blockhistory.Record{}, nil, server.historyReadChange(stamp)
 	}
 	return result, selected, nil
+}
+
+// replayUnavailable is the answer to a caller when a replayed lookup could
+// not be served: the standard "history not available" error. The cause, which
+// can name files on this node, goes to the log only.
+func replayUnavailable(cause error) error {
+	mlog.Log.FileOnlyf("rpc: replayed lookup unavailable: %v", cause)
+	return &transactionHistoryNotAvailableError{}
 }
 
 type transactionHistoryNotAvailableError struct{}

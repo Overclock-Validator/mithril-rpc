@@ -1582,6 +1582,18 @@ func PreloadSource(programKey solana.PublicKey, program *accounts.Account, slot 
 	return solana.PublicKey{}, nil, false
 }
 
+// removeProgramFromCache drops a closed program from the shared cache. A
+// speculative execution publishes nothing (loader instructions are never
+// executed early; this does not rely on that). Nor does a private replay: it
+// runs on an earlier bank, and a program closed there may be deployed again
+// and in use by the node's own replay, which would have to compile it again.
+func removeProgramFromCache(execCtx *ExecutionCtx, key solana.PublicKey) {
+	if execCtx.Speculative || execCtx.SlotCtx == nil || execCtx.SlotCtx.AccountsDb == nil || execCtx.SlotCtx.PrivateReplay {
+		return
+	}
+	execCtx.SlotCtx.AccountsDb.RemoveProgramFromCache(key)
+}
+
 // All loader cache insertions must pass through this helper. A speculative
 // stream records replacements for eviction on discard; the previous program is
 // then reloaded from authoritative account data, never retained from that stream.
@@ -2930,11 +2942,7 @@ func UpgradeableLoaderClose(execCtx *ExecutionCtx, txCtx *TransactionCtx, instrC
 					if err != nil {
 						return err
 					}
-					// A speculative execution publishes nothing (loader instructions
-					// are never executed early; this does not rely on that).
-					if !execCtx.Speculative {
-						execCtx.SlotCtx.AccountsDb.RemoveProgramFromCache(closeKey)
-					}
+					removeProgramFromCache(execCtx, closeKey)
 				}
 
 			default:

@@ -64,7 +64,7 @@ func TestGetTransactionAnswersByReplay(t *testing.T) {
 		case known:
 			return &replay.TransactionReplay{Slot: 77, Signature: signature, Record: record, BlockTime: &blockTime, LogMessages: []string{"Program log: replayed"}}, nil
 		case broken:
-			return nil, replay.ErrSignatureIndexIncomplete
+			return nil, fmt.Errorf("read spooled slot 77: open /var/lib/node/spool/s77.shreds: %w", replay.ErrSignatureIndexIncomplete)
 		}
 		return nil, nil
 	}))
@@ -86,16 +86,20 @@ func TestGetTransactionAnswersByReplay(t *testing.T) {
 	require.NotContains(t, body, "error")
 	require.JSONEq(t, "null", string(body["result"]))
 
+	// The standard "history not available" error, and nothing of the node's
+	// own paths or internals in it.
 	body = getBlockHistoryHTTPCall(t, endpoint, "getTransaction", fmt.Sprintf(`[%q]`, broken))
 	require.Contains(t, body, "error")
 	require.NotContains(t, body, "result")
+	requireGetBlockHistoryError(t, body, -32011, (&transactionHistoryNotAvailableError{}).Error())
+	require.NotContains(t, string(body["error"]), "spool")
 
 	// A record the capture could not produce is an error too.
 	server.InitTransactionReplayer(fakeTransactionReplayer(func(signature solana.Signature) (*replay.TransactionReplay, error) {
 		return &replay.TransactionReplay{Slot: 77, RecordErr: errors.New("no record")}, nil
 	}))
 	body = getBlockHistoryHTTPCall(t, endpoint, "getTransaction", fmt.Sprintf(`[%q]`, known))
-	require.Contains(t, body, "error")
+	requireGetBlockHistoryError(t, body, -32011, (&transactionHistoryNotAvailableError{}).Error())
 }
 
 // Without a transaction history store, getSignatureStatuses with
@@ -191,6 +195,10 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 				block.Rewards = []rpc.BlockReward{{Pubkey: solana.PublicKey{7}, Lamports: 42, PostBalance: 1042, RewardType: rpc.RewardTypeFee}}
 			}
 			return block, nil
+		case 17:
+			// The header is in account history; the block's shreds are gone.
+			return &replay.BlockReplay{Slot: 17, ParentSlot: 15, BlockHeight: 10, Blockhash: [32]byte{6}, PreviousBlockhash: [32]byte{5},
+				BlockTime: &blockTime, SignaturesMissing: !executed, FromHistory: true}, nil
 		case 14:
 			return nil, replay.ErrNoBlockAtSlot
 		case 99:
@@ -252,6 +260,19 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 			require.Equal(t, code, rpcErr.Code, method)
 		}
 	}
+	// A block whose shreds the node no longer holds still has a time and a
+	// header; its signatures are not available.
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlockTime", `[17]`)
+	require.NotContains(t, body, "error")
+	require.JSONEq(t, "1700000123", string(body["result"]))
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[17,{"transactionDetails":"none","rewards":false}]`)
+	require.NotContains(t, body, "error")
+	require.JSONEq(t, "15", string(historyResponseObject(t, body["result"])["parentSlot"]))
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[17,{"transactionDetails":"signatures","rewards":false}]`)
+	var gone struct{ Code int }
+	require.NoError(t, json.Unmarshal(body["error"], &gone))
+	require.Equal(t, int(rpcCodeBlockNotAvailable), gone.Code)
+
 	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[16]`)
 	require.Contains(t, body, "error")
 	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15,{"transactionDetails":"accounts"}]`)

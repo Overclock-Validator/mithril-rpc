@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 
-	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
 	"github.com/filecoin-project/go-jsonrpc"
 	"github.com/gagliardetto/solana-go"
 )
@@ -79,7 +77,7 @@ func orEmpty(v []int) []int {
 
 func inspectedSlot(raw json.RawMessage, method string) (uint64, error) {
 	var slot uint64
-	if err := json.Unmarshal(raw, &slot); err != nil {
+	if !decodeUint64Param(raw, &slot) {
 		return 0, &InvalidParamsError{Message: method + " requires a slot"}
 	}
 	return slot, nil
@@ -171,10 +169,10 @@ func (server *RpcServer) ReplayBlockTransaction(ctx context.Context, p jsonrpc.R
 		if rpcErr := replayedBlockRPCError(ctx, slot, err); isBlockAvailabilityError(rpcErr) {
 			return nil, rpcErr
 		}
-		return nil, fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, err)
+		return nil, replayUnavailable(err)
 	}
 	if result.RecordErr != nil {
-		return nil, fmt.Errorf("%w: %v", transactionhistory.ErrUnavailable, result.RecordErr)
+		return nil, replayUnavailable(result.RecordErr)
 	}
 	transaction, err := encodeHistoryTransaction(result.Record, encoding, options.MaxSupportedTransactionVersion)
 	if err != nil {
