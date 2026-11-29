@@ -370,30 +370,35 @@ func (s *Store) BankAt(slot uint64) (SlotBank, error) {
 	var path string
 	if i >= 0 {
 		path = s.segments[i].chunks[j].bankPath()
-	} else if len(s.segments) > 0 {
-		// The block before the oldest chunk: its segment's base record.
-		if base := s.segments[0].base; base != nil && base.Slot == slot {
-			r := *base
-			s.mu.RUnlock()
-			return r, nil
+	}
+	// The block before a segment's first chunk is in its base record too: the
+	// only one when no chunk before it is kept, or the last was kept without
+	// bank context.
+	var base *SlotBank
+	for k := len(s.segments) - 1; k >= 0; k-- {
+		if b := s.segments[k].base; b != nil && b.Slot == slot {
+			r := *b
+			base = &r
+			break
 		}
 	}
 	s.mu.RUnlock()
-	if path == "" {
-		return SlotBank{}, ErrNoBank
+	if path != "" {
+		d, err := s.banks.get(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return SlotBank{}, err
+		}
+		if err == nil {
+			k := sort.Search(len(d.Slots), func(k int) bool { return d.Slots[k].Slot >= slot })
+			if k < len(d.Slots) && d.Slots[k].Slot == slot {
+				return d.Slots[k], nil
+			}
+		}
 	}
-	d, err := s.banks.get(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return SlotBank{}, ErrNoBank
+	if base != nil {
+		return *base, nil
 	}
-	if err != nil {
-		return SlotBank{}, err
-	}
-	k := sort.Search(len(d.Slots), func(k int) bool { return d.Slots[k].Slot >= slot })
-	if k == len(d.Slots) || d.Slots[k].Slot != slot {
-		return SlotBank{}, ErrNoBank
-	}
-	return d.Slots[k], nil
+	return SlotBank{}, ErrNoBank
 }
 
 // Skipped reports whether the recorded chain has no block at slot: the blocks
@@ -420,7 +425,7 @@ func (s *Store) Skipped(slot uint64) (bool, error) {
 	for _, path := range paths {
 		d, err := s.banks.get(path)
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			continue // the next chunk's parent and heights may still tell
 		}
 		if err != nil {
 			return false, err

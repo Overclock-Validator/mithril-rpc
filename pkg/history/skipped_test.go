@@ -66,3 +66,29 @@ func TestSkippedNeedsTheBlocksAroundIt(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 158, r.Parent)
 }
+
+// A segment that follows a fold kept without records has the block before it
+// in its base record.
+func TestBaseOfALaterSegmentAfterAGap(t *testing.T) {
+	s, err := Open(t.TempDir(), Options{SegmentChunks: 1})
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.AppendKeys(101, 110, nil, testBankData(nil, 101, 110)))
+	require.NoError(t, s.AppendKeys(111, 120, nil, nil))
+	b := testBankData(testBase(118), 121, 123)
+	b.Slots[0].BlockHeight, b.Slots[1].BlockHeight = 69, 70 // the base's is 68
+	require.NoError(t, s.AppendKeys(121, 130, nil, b))
+	r, err := s.BankAt(121)
+	require.NoError(t, err)
+	require.EqualValues(t, 118, r.Parent)
+	r, err = s.BankAt(118)
+	require.NoError(t, err)
+	require.EqualValues(t, 68, r.BlockHeight)
+	_, err = s.BankAt(117)
+	require.ErrorIs(t, err, ErrNoBank)
+	for sl, want := range map[uint64]bool{117: false, 118: false, 119: true, 120: true, 122: true} {
+		got, err := s.Skipped(sl)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "slot %d", sl)
+	}
+}
