@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -186,7 +185,7 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
 	}
-	packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(slot)))
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}

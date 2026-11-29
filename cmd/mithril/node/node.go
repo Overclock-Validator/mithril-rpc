@@ -879,6 +879,20 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if blockstorePath == "" {
 		blockstorePath = getString("ledger-path", "ledger.path")
 	}
+	// Kept blocks: the shred files of the last N slots replay has passed,
+	// for RPC queries about past slots.
+	if keep := config.GetInt("storage.block_retention_slots"); keep < 0 {
+		return fmt.Errorf("storage.block_retention_slots must be >= 0, got %d", keep)
+	} else if keep > 0 {
+		dir := config.GetString("storage.block_retention_dir")
+		if dir == "" {
+			if blockstorePath == "" {
+				return fmt.Errorf("storage.block_retention_slots needs storage.shredstore or storage.block_retention_dir")
+			}
+			dir = filepath.Join(blockstorePath, "blocks")
+		}
+		turbine.SetBlockRetention(dir, uint64(keep))
+	}
 
 	// Offline replay is read first: it changes what the network settings mean.
 	offlineReplay = getBool("offline", "network.offline")
@@ -2704,8 +2718,9 @@ postBootstrap:
 			// No stored transaction history: getTransaction executes the
 			// transaction again on account history, one query at a time on
 			// one thread. It covers folded blocks whose shreds are still in
-			// the spool.
-			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), Workers: 1})
+			// the spool or among the kept blocks
+			// (storage.block_retention_slots).
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), Workers: 1})
 		}
 		if historySession != nil {
 			historySession.SetWatch(rpcWatch)

@@ -53,6 +53,11 @@ type ShredSpool struct {
 	// archiveDir, when set, receives slot files the retention floor drops
 	// instead of their being deleted (SetArchive).
 	archiveDir string
+	// archiveKeep, when non-zero, bounds the archive: a slot file is deleted
+	// once a slot more than archiveKeep slots above it is archived
+	// (SetArchiveRetention). archived holds the archived slots, ascending.
+	archiveKeep uint64
+	archived    []uint64
 }
 
 // SpoolSlotMeta records a slot proven FULLY assembled: every data shred
@@ -412,6 +417,8 @@ func (s *ShredSpool) removeSlotLocked(slot uint64, archive bool) bool {
 		if err := moveFile(s.pathFor(slot), filepath.Join(s.archiveDir, SpoolFileName(slot))); err != nil {
 			mlog.Log.Warnf("shred spool: archiving slot %d failed, deleting it: %v", slot, err)
 			_ = os.Remove(s.pathFor(slot))
+		} else if s.archiveKeep > 0 {
+			s.pruneArchiveLocked(slot)
 		}
 	} else {
 		_ = os.Remove(s.pathFor(slot))
@@ -731,18 +738,93 @@ func (s *ShredSpool) SetArchive(dir string) error {
 	return nil
 }
 
+// SetArchiveRetention is SetArchive with a bound: the archive keeps the slots
+// within keep slots of the newest one archived and deletes older files, those
+// left by an earlier run included. It is the node's store of recent blocks
+// for RPC queries about past slots (rpc.block_retention_slots).
+func (s *ShredSpool) SetArchiveRetention(dir string, keep uint64) error {
+	if keep == 0 {
+		return fmt.Errorf("block retention of 0 slots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var held []uint64
+	for _, entry := range entries {
+		if slot, ok := spoolSlotFromName(entry.Name()); ok {
+			held = append(held, slot)
+		}
+	}
+	sort.Slice(held, func(i, j int) bool { return held[i] < held[j] })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.archiveDir, s.archiveKeep, s.archived = dir, keep, held
+	return nil
+}
+
+// pruneArchiveLocked records slot as archived and deletes the archived files
+// more than archiveKeep slots below the newest.
+func (s *ShredSpool) pruneArchiveLocked(slot uint64) {
+	at := sort.Search(len(s.archived), func(i int) bool { return s.archived[i] >= slot })
+	if at == len(s.archived) || s.archived[at] != slot {
+		s.archived = append(s.archived, 0)
+		copy(s.archived[at+1:], s.archived[at:])
+		s.archived[at] = slot
+	}
+	newest := s.archived[len(s.archived)-1]
+	drop := 0
+	for drop < len(s.archived) && newest-s.archived[drop] > s.archiveKeep {
+		_ = os.Remove(filepath.Join(s.archiveDir, SpoolFileName(s.archived[drop])))
+		drop++
+	}
+	s.archived = s.archived[drop:]
+}
+
+var blockRetention struct {
+	dir  string
+	keep uint64
+}
+
+// SetBlockRetention makes every shred spool this process opens afterwards
+// keep the last keep slots it drops in dir (SetArchiveRetention). Call it
+// before block streaming starts. ShredArchiveEnv, when set, wins: it keeps
+// everything.
+func SetBlockRetention(dir string, keep uint64) {
+	blockRetention.dir, blockRetention.keep = dir, keep
+}
+
+// BlockRetentionDir is the directory past blocks are kept in for this
+// process: the one ShredArchiveEnv names, else the one SetBlockRetention set,
+// else empty.
+func BlockRetentionDir() string {
+	if dir := os.Getenv(ShredArchiveEnv); dir != "" {
+		return dir
+	}
+	return blockRetention.dir
+}
+
 // ShredArchiveEnv names the environment variable that turns on SetArchive for
 // a node's shred spool.
 const ShredArchiveEnv = "MITHRIL_SHRED_ARCHIVE_DIR"
 
 // ArchiveFromEnv calls SetArchive with the directory ShredArchiveEnv names,
-// if any, and reports the directory it set.
+// or failing that SetArchiveRetention with what SetBlockRetention set, and
+// reports the directory it set, if any.
 func ArchiveFromEnv(s *ShredSpool) (string, error) {
-	dir := os.Getenv(ShredArchiveEnv)
-	if dir == "" || s == nil {
+	if s == nil {
 		return "", nil
 	}
-	return dir, s.SetArchive(dir)
+	if dir := os.Getenv(ShredArchiveEnv); dir != "" {
+		return dir, s.SetArchive(dir)
+	}
+	if blockRetention.dir != "" && blockRetention.keep > 0 {
+		return blockRetention.dir, s.SetArchiveRetention(blockRetention.dir, blockRetention.keep)
+	}
+	return "", nil
 }
 
 // moveFile renames src to dst, copying across filesystems. An existing dst

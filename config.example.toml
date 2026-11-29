@@ -147,6 +147,20 @@ name = "mithril"
     rewind_horizon_batches = 64
     # Byte-triggered smaller folds shorten the corresponding slot/time span.
 
+    # Kept blocks: the node's shred spool holds only a window around replay
+    # and deletes slots behind it. With block_retention_slots set, the shred
+    # files (data and coding shreds, as received) of the last N slots replay
+    # has passed are kept instead, abandoned forks included, and older ones
+    # are deleted. RPC queries about past slots that execute a block again
+    # (getBlock, getTransaction, simulateTransaction on a past slot, with
+    # rpc.account_history) read them from here; without it they cover only
+    # the slots still in the spool. Mainnet blocks are about 1.25 MiB of
+    # shreds a slot, so 8192 slots (about 55 minutes) is about 10 GiB.
+    # 0 (default) keeps nothing. MITHRIL_SHRED_ARCHIVE_DIR, when set, wins
+    # and keeps everything.
+    # block_retention_slots = 8192
+    # block_retention_dir = "<shredstore>/blocks"
+
     # Background compaction: reclaims dead bytes from out-of-horizon segments
     # and bootstrap appendvecs (folds never overwrite, so superseded account
     # versions accumulate). Enabled by default in rooted-durable mode. Large

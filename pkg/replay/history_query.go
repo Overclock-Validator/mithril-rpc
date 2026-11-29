@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
@@ -330,7 +329,7 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 	}
 
 	lap(&parts.Records, &mark)
-	packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(slot)))
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}

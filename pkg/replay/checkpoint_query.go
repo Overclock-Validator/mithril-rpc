@@ -48,6 +48,10 @@ type CheckpointQuerier struct {
 	Persisted *state.MithrilState
 	// ShredDir holds the spooled shred files of the slots to replay.
 	ShredDir string
+	// BlockDir, when set, holds the shred files of slots the spool has
+	// already dropped: the node's kept blocks. A slot missing from ShredDir
+	// is read from here.
+	BlockDir string
 	// Workers is the transaction parallelism of the private replay. A node
 	// answering RPC queries beside its own replay should use 1, so queries
 	// never take more than one core from it.
@@ -387,7 +391,7 @@ func (q *CheckpointQuerier) replayFoldTo(ctx context.Context, slot uint64, hints
 		stop()
 		warming.Wait()
 	}()
-	decoded := DecodeSpooledBlocksAhead(work, q.ShredDir, slots, spooledDecodeAhead)
+	decoded := DecodeSpooledBlocksAhead(work, q.ShredDir, slots, spooledDecodeAhead, q.BlockDir)
 	replay, err := NewCheckpointReplay(ctx, q.DB, view, q.Persisted, workers)
 	if err != nil {
 		return nil, err

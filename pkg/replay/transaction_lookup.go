@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
@@ -45,7 +44,7 @@ func (q *CheckpointQuerier) locate(ctx context.Context, signature solana.Signatu
 			return nil, 0, err
 		}
 		at := candidates[i]
-		packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(at.Slot)))
+		packets, err := ReadSpooledSlot(at.Slot, q.ShredDir, q.BlockDir)
 		if err != nil {
 			unread = fmt.Errorf("read spooled slot %d: %w", at.Slot, err)
 			continue

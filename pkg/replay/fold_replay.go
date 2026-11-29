@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -103,7 +102,7 @@ func (q *CheckpointQuerier) buildFold(ctx context.Context, boundary uint64, hint
 		stop()
 		warming.Wait()
 	}()
-	decoded := DecodeSpooledBlocksAhead(work, q.ShredDir, kept.slots, spooledDecodeAhead)
+	decoded := DecodeSpooledBlocksAhead(work, q.ShredDir, kept.slots, spooledDecodeAhead, q.BlockDir)
 	replay, err := NewCheckpointReplay(ctx, q.DB, view, q.Persisted, q.Workers)
 	if err != nil {
 		return nil, err
@@ -154,7 +153,7 @@ func (fold *FoldReplay) transaction(ctx context.Context, q *CheckpointQuerier, s
 	if !ok {
 		return nil, ErrNoBlockAtSlot
 	}
-	packets, err := turbine.ReadSpoolFile(filepath.Join(q.ShredDir, turbine.SpoolFileName(slot)))
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}
