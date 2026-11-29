@@ -29,7 +29,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/google/nftables v0.3.0
 	github.com/gtank/merlin v0.1.1
-	github.com/gtank/ristretto255 v0.1.2
+	github.com/gtank/ristretto255 v0.2.0
 	github.com/iden3/go-iden3-crypto v0.0.16
 	github.com/klauspost/compress v1.18.0
 	github.com/klauspost/reedsolomon v1.14.0
