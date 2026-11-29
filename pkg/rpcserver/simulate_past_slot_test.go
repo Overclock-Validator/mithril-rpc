@@ -141,6 +141,32 @@ func TestSimulationRunsOnPastSlotWithOverrides(t *testing.T) {
 	_, failure = call(map[string]any{"slot": 100, "accountOverrides": map[string]any{solana.PublicKey(sealevel.SysvarClockAddr).String(): map[string]any{"lamports": 5}}})
 	require.Contains(t, failure, "cannot replace the sysvar")
 
+	// With the following block's clock at hand, the simulation runs on it:
+	// the context names that block's slot, and the accounts are still the
+	// past slot's. frozenClock keeps the past slot's own clock.
+	base := replayer.bank.Bank
+	clock, ok := base.BankSysvars.Clock()
+	require.True(t, ok)
+	clockAccount, ok := base.BankSysvars.CloneAccount(sealevel.SysvarClockAddr)
+	require.True(t, ok)
+	clock.Slot = 103
+	clockAccount.Data = clock.MustMarshal()
+	nextSysvars, err := base.BankSysvars.DeriveOwned(103, clockAccount)
+	require.NoError(t, err)
+	next := *base
+	next.Slot, next.BankSysvars = 103, nextSysvars
+	replayer.bank.Next = &next
+	later, failure := call(map[string]any{"slot": 100})
+	require.Empty(t, failure)
+	require.Nil(t, later.Value.Err)
+	require.Equal(t, uint64(103), later.Context.Slot)
+	require.Equal(t, []uint64{70_000_000, 9_000_000, 1}, *later.Value.PreBalances)
+	frozen, failure := call(map[string]any{"slot": 100, "frozenClock": true})
+	require.Empty(t, failure)
+	require.Equal(t, uint64(100), frozen.Context.Slot)
+	_, failure = call(map[string]any{"frozenClock": true})
+	require.Contains(t, failure, "frozenClock needs slot")
+
 	// Nothing reached the node's own accounts.
 	stored, err := server.acctsDb.GetAccount(100, payer.PublicKey())
 	require.NoError(t, err)

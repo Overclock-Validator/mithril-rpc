@@ -219,6 +219,10 @@ func viewExecutionBank(ctx context.Context, r *bankview.Read) (*replay.ChainTipS
 type simulatePast struct {
 	slot      uint64
 	overrides map[solana.PublicKey]accountOverride
+	// frozenClock keeps the past slot's own clock. By default the simulation
+	// runs on the clock of the block after it, as a transaction landing
+	// after that slot would.
+	frozenClock bool
 }
 
 // accountOverride replaces fields of one account before a simulation; a nil
@@ -363,6 +367,9 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 		var from *replay.HistoryBank
 		if from, err = server.pastBank(ctx, past.slot); err == nil {
 			bank = from.Bank
+			if !past.frozenClock && from.Next != nil {
+				bank = from.Next
+			}
 			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, from, tx, responseKeys, captureExecution, past.overrides)
 		}
 	} else {

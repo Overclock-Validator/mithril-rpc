@@ -118,8 +118,10 @@ type simulateTransactionConfig struct {
 	commitment             string
 	minContextSlot         *uint64
 	accounts               *simulateAccountsConfig
-	// past, when set, simulates on the bank after a folded slot (the slot
-	// and accountOverrides options, which are this node's own extensions).
+	// past, when set, simulates on the state after a folded slot (the slot,
+	// accountOverrides and frozenClock options, which are this node's own
+	// extensions). The simulation then runs as a transaction of the block
+	// after that slot would: the response's context slot is that block's.
 	past *simulatePast
 }
 
@@ -492,6 +494,7 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 			Encoding  string   `json:"encoding"`
 		} `json:"accounts"`
 		Slot             *uint64 `json:"slot"`
+		FrozenClock      *bool   `json:"frozenClock"`
 		AccountOverrides map[string]struct {
 			Lamports   *uint64 `json:"lamports"`
 			Data       *string `json:"data"`
@@ -532,6 +535,9 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 		if len(options.AccountOverrides) > 0 {
 			return conf, &InvalidParamsError{Message: "accountOverrides needs slot"}
 		}
+		if options.FrozenClock != nil {
+			return conf, &InvalidParamsError{Message: "frozenClock needs slot"}
+		}
 		return conf, nil
 	}
 	if options.MinContextSlot != nil {
@@ -540,7 +546,8 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 	if len(options.AccountOverrides) > maxSimulationOverrides {
 		return conf, &InvalidParamsError{Message: fmt.Sprintf("too many accountOverrides; max %d", maxSimulationOverrides)}
 	}
-	conf.past = &simulatePast{slot: *options.Slot, overrides: make(map[solana.PublicKey]accountOverride, len(options.AccountOverrides))}
+	conf.past = &simulatePast{slot: *options.Slot, overrides: make(map[solana.PublicKey]accountOverride, len(options.AccountOverrides)),
+		frozenClock: options.FrozenClock != nil && *options.FrozenClock}
 	for address, fields := range options.AccountOverrides {
 		key, err := solana.PublicKeyFromBase58(address)
 		if err != nil {

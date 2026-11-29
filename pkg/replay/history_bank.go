@@ -9,6 +9,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/history"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/gagliardetto/solana-go"
 )
 
@@ -20,6 +21,15 @@ type HistoryBank struct {
 	// Bank holds the sysvars, features, fees, blockhash queue and epoch
 	// stakes of the slot.
 	Bank *ChainTipSnapshot
+	// Next is the same bank as a transaction of the following block sees it:
+	// that block's slot, clock and slot hashes, over this slot's accounts
+	// and blockhash queue. A transaction that lands after slot N runs in a
+	// later block, so this is the bank that reproduces what it would have
+	// done; Bank keeps slot N's own clock. NextRecorded is set when the
+	// following block's real clock was read from history, and unset when
+	// only the slot number was advanced. Nil when it could not be built.
+	Next         *ChainTipSnapshot
+	NextRecorded bool
 	// Setup is the time rebuilding it took.
 	Setup time.Duration
 	// Read returns accounts as of the bank's slot: nil for an account that
@@ -85,7 +95,68 @@ func (q *CheckpointQuerier) BankAt(ctx context.Context, slot uint64) (*HistoryBa
 	read := func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
 		return source.at(ctx, slot, keys)
 	}
-	return &HistoryBank{Bank: replay.bank, Setup: time.Since(start), Read: read}, nil
+	bank := &HistoryBank{Bank: replay.bank, Read: read}
+	bank.Next, bank.NextRecorded = nextBlockBank(ctx, source, at, replay.bank, schedule)
+	bank.Setup = time.Since(start)
+	return bank, nil
+}
+
+// nextBlockScan bounds the search for the block after a slot.
+const nextBlockScan = 64
+
+// nextBlockBank returns bank as a transaction of the block after it sees it.
+// The clock and the slot hashes of that block are read from history when the
+// block is folded; otherwise only the clock's slot is advanced. It returns
+// nil across an epoch boundary, where more than the clock changes.
+func nextBlockBank(ctx context.Context, source *historyAccounts, at history.SlotBank, bank *ChainTipSnapshot, schedule *sealevel.SysvarEpochSchedule) (*ChainTipSnapshot, bool) {
+	if bank == nil || bank.BankSysvars == nil || schedule == nil {
+		return nil, false
+	}
+	childSlot, recorded := at.Slot+1, false
+	var updates []*accounts.Account
+	for s := at.Slot + 1; s <= at.Slot+nextBlockScan; s++ {
+		child, err := source.store.BankAt(s)
+		if err != nil {
+			continue
+		}
+		if child.Parent != at.Slot {
+			break
+		}
+		keys := []solana.PublicKey{sealevel.SysvarClockAddr, sealevel.SysvarSlotHashesAddr}
+		found, err := source.at(ctx, s, keys)
+		if err == nil && found[0] != nil && found[1] != nil {
+			for i, acct := range found {
+				owned := acct.Clone()
+				owned.Key = keys[i]
+				updates = append(updates, owned)
+			}
+			childSlot, recorded = s, true
+		}
+		break
+	}
+	if schedule.GetEpoch(childSlot) != schedule.GetEpoch(at.Slot) {
+		return nil, false
+	}
+	if !recorded {
+		clock, ok := bank.BankSysvars.Clock()
+		acct, have := bank.BankSysvars.CloneAccount(sealevel.SysvarClockAddr)
+		if !ok || !have {
+			return nil, false
+		}
+		clock.Slot = childSlot
+		acct.Data = clock.MustMarshal()
+		updates = []*accounts.Account{acct}
+	}
+	sysvars, err := bank.BankSysvars.DeriveOwned(childSlot, updates...)
+	if err != nil {
+		return nil, false
+	}
+	if clock, ok := sysvars.Clock(); !ok || clock.Slot != childSlot {
+		return nil, false
+	}
+	next := *bank
+	next.Slot, next.BankSysvars = childSlot, sysvars
+	return &next, recorded
 }
 
 // historyBankError names a slot history cannot serve as not available.
