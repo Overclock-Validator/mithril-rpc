@@ -62,7 +62,7 @@ func (server *RpcServer) GetSignatureStatuses(ctx context.Context, p jsonrpc.Raw
 	if err != nil {
 		return GetSignatureStatusesResp{}, &signatureStatusUnavailableError{}
 	}
-	response := GetSignatureStatusesResp{Context: GetBalanceRespContext{APIVersion: "mithril 0.1", Slot: view.Tip.Slot},
+	response := GetSignatureStatusesResp{Context: GetBalanceRespContext{APIVersion: apiVersion(), Slot: view.Tip.Slot},
 		Value: make([]*SignatureStatusValue, len(signatures))}
 	levels := server.unrootedResultLevels(view)
 	for i, result := range view.Results {

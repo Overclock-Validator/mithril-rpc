@@ -323,7 +323,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 
 	resp := SimulateTransactionResp{
 		Context: SimulateTransactionRespContext{
-			ApiVersion: "mithril 0.1",
+			ApiVersion: apiVersion(),
 			Slot:       slotCtx.Slot,
 		},
 		Value: SimulateTransactionRespValue{
@@ -728,7 +728,7 @@ func earlyFailResponse(errStr any, replacementBlockhash *ReplacementBlockhashPay
 	}
 	resp := SimulateTransactionResp{
 		Context: SimulateTransactionRespContext{
-			ApiVersion: "mithril 0.1",
+			ApiVersion: apiVersion(),
 			Slot:       slot,
 		},
 		Value: SimulateTransactionRespValue{

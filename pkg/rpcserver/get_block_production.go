@@ -101,7 +101,7 @@ func (rpcServer *RpcServer) GetBlockProduction(ctx context.Context, p jsonrpc.Ra
 	}
 
 	return GetBlockProductionResp{
-		Context: GetBalanceRespContext{APIVersion: "mithril 0.1", Slot: rooted.Slot},
+		Context: GetBalanceRespContext{APIVersion: apiVersion(), Slot: rooted.Slot},
 		Value: BlockProductionResults{
 			ByIdentity: byIdentity,
 			Range:      BlockProductionRange{FirstSlot: firstSlot, LastSlot: lastSlot},
