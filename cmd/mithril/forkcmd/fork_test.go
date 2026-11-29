@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -304,7 +305,11 @@ func TestFeatureActive(t *testing.T) {
 
 // A read of more data than the node returns at once is answered in parts.
 func TestDatasourceSplitsLargeReads(t *testing.T) {
+	old := maxBody
+	maxBody = 4096
+	defer func() { maxBody = old }()
 	var calls int
+	var refusal error
 	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var c rpcCall
@@ -313,8 +318,16 @@ func TestDatasourceSplitsLargeReads(t *testing.T) {
 		json.Unmarshal(c.Params, &p)
 		var keys []string
 		json.Unmarshal(p[0], &keys)
-		if len(keys) > 1 || len(p) != 2 {
-			answer(w, nil, fmt.Errorf("getMultipleAccounts exceeds 16 MiB account data budget"))
+		if len(p) != 2 || len(keys) > 1 && refusal == nil {
+			answer(w, nil, errors.New("no config"))
+			return
+		}
+		if len(keys) > 1 && refusal.Error() == "" { // a node without a limit
+			answer(w, map[string]any{"value": strings.Repeat("x", 2*maxBody)}, nil)
+			return
+		}
+		if len(keys) > 1 || keys[0] == "bad" {
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -32602, "message": refusal.Error()}})
 			return
 		}
 		var v any
@@ -326,11 +339,22 @@ func TestDatasourceSplitsLargeReads(t *testing.T) {
 	defer node.Close()
 	front := httptest.NewServer(datasource(node.URL, 256))
 	defer front.Close()
-	resp, err := http.Post(front.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":"x","method":"getMultipleAccounts","params":[["a","none","b","a"],{"encoding":"base64"}]}`))
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	out, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.JSONEq(t, `{"jsonrpc":"2.0","id":"x","result":{"context":{"slot":7},"value":["account a",null,"account b","account a"]}}`, string(out))
-	require.Equal(t, 4, calls) // the refused read, then each account once
+	post := func(keys string) string {
+		calls = 0
+		resp, err := http.Post(front.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":"x","method":"getMultipleAccounts","params":[[`+keys+`],{"encoding":"base64"}]}`))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return string(out)
+	}
+	// The refusal's wording is not relied on; an answer past maxBody counts.
+	for _, text := range []string{"exceeds 16 MiB account data budget", "hold more than 64 MiB of data", ""} {
+		refusal = errors.New(text)
+		require.JSONEq(t, `{"jsonrpc":"2.0","id":"x","result":{"context":{"slot":7},"value":["account a",null,"account b","account a"]}}`, post(`"a","none","b","a"`))
+		require.Equal(t, 4, calls) // the first read, then each account once
+	}
+	// A call that is wrong in itself keeps the node's answer.
+	refusal = errors.New("invalid account key")
+	require.Contains(t, post(`"bad","a"`), "invalid account key")
 }

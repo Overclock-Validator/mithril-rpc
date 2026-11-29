@@ -35,8 +35,10 @@ const (
 	// startLead is how many slots before the pinned one Surfpool starts, so
 	// that the slots it closes before the fork is ready stay behind it.
 	startLead = 256
-	maxBody   = 64 << 20
 )
+
+// maxBody bounds one answer held in memory.
+var maxBody = 256 << 20
 
 // bundledPrograms ship inside Surfpool, which does not read them from its
 // datasource until they are reset.
@@ -154,7 +156,7 @@ func (c *client) call(ctx context.Context, method string, params any, into any) 
 		return fmt.Errorf("%s: %w", method, withoutURL(err))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBody)))
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
@@ -288,10 +290,6 @@ func featureArgs(ctx context.Context, node *client, slot uint64, known map[strin
 	return args, active, missing, nil
 }
 
-// dataBudgetError is the node's refusal of a getMultipleAccounts whose account
-// data is too much for one answer.
-const dataBudgetError = "account data budget"
-
 func forward(ctx context.Context, upstream *http.Client, target string, body []byte) (status int, answer []byte, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
@@ -303,8 +301,24 @@ func forward(ctx context.Context, upstream *http.Client, target string, body []b
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	answer, err = io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	answer, err = io.ReadAll(io.LimitReader(resp.Body, int64(maxBody)+1))
+	if err == nil && len(answer) > maxBody {
+		err = errTooLarge
+	}
 	return resp.StatusCode, answer, err
+}
+
+var errTooLarge = errors.New("the node's answer is too large")
+
+// refused reports whether a JSON-RPC answer is an invalid-parameters error,
+// which is how a node refuses more account data than it reads in one call.
+func refused(answer []byte) bool {
+	var out struct {
+		Error *struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(answer, &out) == nil && out.Error != nil && out.Error.Code == -32602
 }
 
 // splitAccounts answers a getMultipleAccounts call one account at a time. The
@@ -378,15 +392,21 @@ func datasource(target string, lead uint64) http.Handler {
 			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		status, answer, err := forward(r.Context(), upstream, target, body)
-		if err != nil {
-			http.Error(w, "node unreachable", http.StatusBadGateway)
-			return
-		}
 		var call struct {
 			Method string `json:"method"`
 		}
-		if json.Unmarshal(body, &call) == nil && call.Method == "getEpochInfo" {
+		_ = json.Unmarshal(body, &call)
+		status, answer, err := forward(r.Context(), upstream, target, body)
+		if call.Method == "getMultipleAccounts" && (errors.Is(err, errTooLarge) || err == nil && refused(answer)) {
+			if whole, splitErr := splitAccounts(r.Context(), upstream, target, body); splitErr == nil {
+				status, answer, err = http.StatusOK, whole, nil
+			}
+		}
+		if err != nil {
+			http.Error(w, "node unreachable, or its answer too large", http.StatusBadGateway)
+			return
+		}
+		if call.Method == "getEpochInfo" {
 			var out map[string]json.RawMessage
 			var info epochInfo
 			if json.Unmarshal(answer, &out) == nil && out["result"] != nil && json.Unmarshal(out["result"], &info) == nil {
@@ -396,11 +416,6 @@ func datasource(target string, lead uint64) http.Handler {
 						answer = b
 					}
 				}
-			}
-		}
-		if call.Method == "getMultipleAccounts" && bytes.Contains(answer, []byte(dataBudgetError)) {
-			if whole, err := splitAccounts(r.Context(), upstream, target, body); err == nil {
-				status, answer = http.StatusOK, whole
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
