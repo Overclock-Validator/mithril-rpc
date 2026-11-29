@@ -218,9 +218,18 @@ func rpcExecutionRootMatches(db *accountsdb.AccountsDb, slot uint64) bool {
 }
 
 func rpcExecutionStakes(s *state.MithrilState, resume *ResumeState, slot, epoch, snapshotEpoch uint64) (epochstakes.Snapshot, error) {
-	key := safemath.SaturatingAddU64(epoch, 1)
-	var data []byte
-	var failed error
+	key, data, err := rpcExecutionStakeBytes(s, resume, slot, epoch, snapshotEpoch)
+	if err != nil {
+		return epochstakes.Snapshot{}, err
+	}
+	return decodeRPCExecutionStakes(key, data)
+}
+
+// rpcExecutionStakeBytes selects the serialized stakes a bank of epoch
+// executes with, and their generation (epoch+1): the node's own computed
+// stakes once it has rooted a context, the snapshot manifest's before.
+func rpcExecutionStakeBytes(s *state.MithrilState, resume *ResumeState, slot, epoch, snapshotEpoch uint64) (key uint64, data []byte, failed error) {
+	key = safemath.SaturatingAddU64(epoch, 1)
 	// The node's replay changes these fields while a query reads them.
 	s.ReadForQueries(func() {
 		persisted := false
@@ -244,15 +253,19 @@ func rpcExecutionStakes(s *state.MithrilState, resume *ResumeState, slot, epoch,
 			}
 			for _, seed := range seeds {
 				if seed.runtimeEpoch == key {
-					data = seed.data
+					// Copied: the state's own bytes may be replaced once the
+					// lock is released.
+					data = append([]byte(nil), seed.data...)
 					break
 				}
 			}
 		}
 	})
-	if failed != nil {
-		return epochstakes.Snapshot{}, failed
-	}
+	return key, data, failed
+}
+
+// decodeRPCExecutionStakes decodes one generation of serialized stakes.
+func decodeRPCExecutionStakes(key uint64, data []byte) (epochstakes.Snapshot, error) {
 	cache := epochstakes.NewEpochStakesCache()
 	loaded, err := cache.DeserializeAndLoadEpoch(data)
 	if err != nil || loaded != key {

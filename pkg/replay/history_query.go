@@ -3,7 +3,6 @@ package replay
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"time"
@@ -12,14 +11,15 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/history"
+	"github.com/Overclock-Validator/mithril/pkg/lthash"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
 	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
-	"github.com/mr-tron/base58"
 )
 
 // A transaction query answered from account history: no fold is replayed.
@@ -99,92 +99,113 @@ func (h *historyAccounts) at(ctx context.Context, slot uint64, keys []solana.Pub
 	return out, nil
 }
 
-// historyResumeRecord rebuilds the record a replay starts from at the folded
-// block parent, from history's bank records and the sysvar accounts as of
-// that block.
-func historyResumeRecord(h *historyAccounts, parent history.SlotBank, epoch uint64, clock, slotHashesAccount *accounts.Account) (*state.ResumeContext, error) {
+var zeroHistoryLtHash [2048]byte
+
+// historyBlockhashQueue rebuilds the recent blockhash queue and latest evicted
+// blockhash as of parent directly in binary form (no base58 round-trip).
+func historyBlockhashQueue(h *historyAccounts, parent history.SlotBank) ([]history.BlockhashFee, [32]byte, error) {
 	chunk, err := h.store.ChunkBankAtOrBefore(parent.Slot)
 	if err != nil {
-		return nil, fmt.Errorf("%w: no chunk bank record at or before slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
+		return nil, [32]byte{}, fmt.Errorf("%w: no chunk bank record at or before slot %d: %v", errHistoryCannotAnswer, parent.Slot, err)
 	}
-	// The blockhash queue as of the chunk's last block, then one entry for
-	// every folded block after it up to parent, found through Parent links.
 	var later []history.SlotBank
 	for at := parent; at.Slot > chunk.Slot; {
 		later = append(later, at)
 		if at.Parent == 0 || at.Parent >= at.Slot {
-			return nil, fmt.Errorf("%w: bank record of slot %d names no parent", errHistoryCannotAnswer, at.Slot)
+			return nil, [32]byte{}, fmt.Errorf("%w: bank record of slot %d names no parent", errHistoryCannotAnswer, at.Slot)
 		}
 		if at.Parent <= chunk.Slot {
 			if at.Parent != chunk.Slot {
-				return nil, fmt.Errorf("%w: bank records skip the chunk boundary %d", errHistoryCannotAnswer, chunk.Slot)
+				return nil, [32]byte{}, fmt.Errorf("%w: bank records skip the chunk boundary %d", errHistoryCannotAnswer, chunk.Slot)
 			}
 			break
 		}
 		if at, err = h.store.BankAt(at.Parent); err != nil {
-			return nil, fmt.Errorf("%w: bank record before slot %d: %v", errHistoryCannotAnswer, later[len(later)-1].Slot, err)
+			return nil, [32]byte{}, fmt.Errorf("%w: bank record before slot %d: %v", errHistoryCannotAnswer, later[len(later)-1].Slot, err)
 		}
 	}
 	queue, evicted := blockhashQueueAfter(chunk, later)
 	if len(queue) == 0 {
-		return nil, fmt.Errorf("%w: no recent blockhashes at slot %d", errHistoryCannotAnswer, parent.Slot)
+		return nil, [32]byte{}, fmt.Errorf("%w: no recent blockhashes at slot %d", errHistoryCannotAnswer, parent.Slot)
 	}
-
-	if clock == nil || slotHashesAccount == nil {
-		return nil, fmt.Errorf("%w: clock or slot hashes sysvar absent at slot %d", errHistoryCannotAnswer, parent.Slot)
-	}
-	var slotHashes sealevel.SysvarSlotHashes
-	if err := slotHashes.UnmarshalWithDecoder(bin.NewBinDecoder(slotHashesAccount.Data)); err != nil {
-		return nil, fmt.Errorf("decode slot hashes at slot %d: %w", parent.Slot, err)
-	}
-
-	record := &state.ResumeContext{
-		Slot:        parent.Slot,
-		Bankhash:    base58.Encode(parent.Bankhash[:]),
-		BlockHeight: parent.BlockHeight,
-		Epoch:       epoch,
-		// A cone replay computes no bank hash, so the running account hash,
-		// which history keeps only per chunk, is left empty.
-		AcctsLtHash:          base64.StdEncoding.EncodeToString(make([]byte, 2048)),
-		LamportsPerSignature: parent.LamportsPerSignature,
-		PrevLamportsPerSig:   parent.PrevLamportsPerSignature,
-		NumSignatures:        parent.NumSignatures,
-		EvictedBlockhash:     base58.Encode(evicted[:]),
-		Blockhash:            base58.Encode(parent.Blockhash[:]),
-		Clock:                base64.StdEncoding.EncodeToString(clock.Data),
-	}
-	for _, entry := range queue {
-		record.RecentBlockhashes = append(record.RecentBlockhashes, state.BlockhashEntry{Blockhash: base58.Encode(entry.Blockhash[:]), LamportsPerSignature: entry.LamportsPerSignature})
-	}
-	for _, entry := range slotHashes {
-		record.SlotHashes = append(record.SlotHashes, state.SlotHashEntry{Slot: entry.Slot, Hash: base58.Encode(entry.Hash[:])})
-	}
-	return record, nil
+	return queue, evicted, nil
 }
 
-// epochFeatureAccounts returns the feature gate accounts as of slot, read once
-// per epoch and then shared.
-func (q *CheckpointQuerier) epochFeatureAccounts(ctx context.Context, source *historyAccounts, slot, epoch uint64) ([]solana.PublicKey, []*accounts.Account, error) {
+// epochFeaturesAt returns the decoded feature gate state and settled feature
+// accounts as of epoch, read and unmarshaled once per epoch and then shared.
+func (q *CheckpointQuerier) epochFeaturesAt(ctx context.Context, source *historyAccounts, slot, epoch uint64) (*cachedEpochFeatures, error) {
 	q.featuresMu.Lock()
 	defer q.featuresMu.Unlock()
 	if q.featureKeys == nil {
 		for _, gate := range features.AllFeatureGates {
 			q.featureKeys = append(q.featureKeys, gate.Address)
 		}
-		q.featureAccounts = make(map[uint64][]*accounts.Account)
+		q.epochFeatures = make(map[uint64]*cachedEpochFeatures)
 	}
-	if cached, ok := q.featureAccounts[epoch]; ok {
-		return q.featureKeys, cached, nil
+	if cached, ok := q.epochFeatures[epoch]; ok {
+		return cached, nil
 	}
 	loaded, err := source.at(ctx, slot, q.featureKeys)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if len(q.featureAccounts) >= 4 {
-		clear(q.featureAccounts)
+	cf := &cachedEpochFeatures{
+		settledKeys:  make([]solana.PublicKey, 0, len(loaded)),
+		settledAccts: make([]*accounts.Account, 0, len(loaded)),
+		activated:    make([]activatedFeatureGate, 0, len(loaded)),
 	}
-	q.featureAccounts[epoch] = loaded
-	return q.featureKeys, loaded, nil
+	for i, gate := range features.AllFeatureGates {
+		acct := loaded[i]
+		if acct == nil || acct.Lamports == 0 || acct.Owner != addresses.FeatureAddr {
+			continue
+		}
+		var feature features.FeatureAcct
+		if err := feature.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)); err != nil {
+			return nil, fmt.Errorf("decode rooted feature %s: %w", gate.Name, err)
+		}
+		if feature.ActivatedAt != nil {
+			cf.activated = append(cf.activated, activatedFeatureGate{gate: gate, activatedAt: *feature.ActivatedAt})
+			cf.settledKeys = append(cf.settledKeys, gate.Address)
+			cf.settledAccts = append(cf.settledAccts, acct)
+		}
+	}
+	if len(q.epochFeatures) >= 4 {
+		clear(q.epochFeatures)
+	}
+	q.epochFeatures[epoch] = cf
+	return cf, nil
+}
+
+// epochStakesSnapshot is rpcExecutionStakes for banks rebuilt from history,
+// keeping the decoded stakes of the last few generations: decoding them is
+// about a millisecond, and every query of an epoch uses the same ones. The
+// serialized stakes are selected as rpcExecutionStakes selects them on every
+// call, and a kept decode is used only while those bytes are the same, so a
+// node that replaces its stakes (an epoch boundary, a snapshot's manifest
+// stakes retiring) is followed at once. The stakes returned are shared and
+// must not be changed.
+func (q *CheckpointQuerier) epochStakesSnapshot(s *state.MithrilState, slot, epoch, snapshotEpoch uint64) (epochstakes.Snapshot, error) {
+	key, data, err := rpcExecutionStakeBytes(s, nil, slot, epoch, snapshotEpoch)
+	if err != nil {
+		return epochstakes.Snapshot{}, err
+	}
+	q.stakesMu.Lock()
+	kept, ok := q.epochStakes[key]
+	q.stakesMu.Unlock()
+	if ok && bytes.Equal(kept.raw, data) {
+		return kept.snap, nil
+	}
+	view, err := decodeRPCExecutionStakes(key, data)
+	if err != nil {
+		return epochstakes.Snapshot{}, err
+	}
+	q.stakesMu.Lock()
+	if q.epochStakes == nil || len(q.epochStakes) >= 4 {
+		q.epochStakes = make(map[uint64]cachedEpochStakes)
+	}
+	q.epochStakes[key] = cachedEpochStakes{raw: append([]byte(nil), data...), snap: view}
+	q.stakesMu.Unlock()
+	return view, nil
 }
 
 // forgetUnsettledFeatures drops from the preloaded accounts every feature
@@ -293,8 +314,6 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 		load: func(ctx context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
 			return accountsAtInParts(ctx, source, at.Slot, keys, workers)
 		}}
-	// The bank is built from every sysvar and feature account as of the
-	// parent: read them in one batch, not one by one.
 	var bankKeys []solana.PublicKey
 	if err := sealevel.RangeBankSysvarAddresses(func(key solana.PublicKey) error { bankKeys = append(bankKeys, key); return nil }); err != nil {
 		return nil, err
@@ -305,8 +324,7 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 	}
 	tail.preload(bankKeys, bankAccounts)
 	lap(&parts.BankAccounts, mark)
-	// The record needs the clock and the slot hashes: taken from the batch
-	// just read, not read again.
+
 	var clockAccount, slotHashesAccount *accounts.Account
 	for i, key := range bankKeys {
 		switch key {
@@ -316,29 +334,119 @@ func (q *CheckpointQuerier) bankFromHistory(ctx context.Context, source *history
 			slotHashesAccount = bankAccounts[i]
 		}
 	}
-	record, err := historyResumeRecord(source, at, schedule.GetEpoch(at.Slot), clockAccount, slotHashesAccount)
+	if clockAccount == nil || slotHashesAccount == nil {
+		return nil, fmt.Errorf("%w: clock or slot hashes sysvar absent at slot %d", errHistoryCannotAnswer, at.Slot)
+	}
+	queue, evicted, err := historyBlockhashQueue(source, at)
 	if err != nil {
 		return nil, err
+	}
+	fees := reconstructFeeRateGovernor(q.Persisted)
+	if fees == nil || (at.Slot > 0 && at.BlockHeight == 0) {
+		return nil, fmt.Errorf("%w: bank at slot %d: rooted execution blockhash or fee metadata is unavailable", errHistoryCannotAnswer, at.Slot)
+	}
+	fees.LamportsPerSignature = at.LamportsPerSignature
+	fees.PrevLamportsPerSignature = at.PrevLamportsPerSignature
+	if at.Blockhash == ([32]byte{}) || queue[0].Blockhash != at.Blockhash {
+		return nil, fmt.Errorf("%w: bank at slot %d: recent blockhash queue does not match blockhash", errHistoryCannotAnswer, at.Slot)
+	}
+	if queue[0].LamportsPerSignature != fees.LamportsPerSignature {
+		return nil, fmt.Errorf("%w: bank at slot %d: blockhash fee does not match governor", errHistoryCannotAnswer, at.Slot)
+	}
+	recent := make(sealevel.SysvarRecentBlockhashes, len(queue))
+	for i, entry := range queue {
+		recent[i] = sealevel.RecentBlockHashesEntry{
+			Blockhash:     entry.Blockhash,
+			FeeCalculator: sealevel.FeeCalculator{LamportsPerSignature: entry.LamportsPerSignature},
+		}
 	}
 	lap(&parts.Queue, mark)
-	// Feature accounts are read once per epoch: a feature is activated only
-	// at an epoch boundary, so which ones are active is the same for every
-	// slot of an epoch. (An account for a feature still pending may appear
-	// during the epoch; absent or pending, it is not active.)
-	featureKeys, featureAccounts, err := q.epochFeatureAccounts(ctx, source, at.Slot, schedule.GetEpoch(at.Slot))
+
+	epoch := schedule.GetEpoch(at.Slot)
+	ef, err := q.epochFeaturesAt(ctx, source, at.Slot, epoch)
 	if err != nil {
 		return nil, err
 	}
-	tail.preload(featureKeys, featureAccounts)
+	tail.preload(ef.settledKeys, ef.settledAccts)
 	lap(&parts.Features, mark)
-	replay, err := newCheckpointReplayFrom(ctx, q.DB, tail, q.Persisted, record, workers)
+
+	owned := make([]*accounts.Account, 0, len(bankAccounts))
+	for i, acct := range bankAccounts {
+		if acct == nil || acct.Lamports == 0 {
+			continue
+		}
+		cloned := acct.Clone()
+		cloned.Key = bankKeys[i]
+		if [32]byte(bankKeys[i]) == sealevel.SysvarRecentBlockHashesAddr {
+			cloned.Data = recent.MustMarshal()
+		}
+		owned = append(owned, cloned)
+	}
+	sysvars, err := sealevel.NewBankSysvarsOwned(at.Slot, owned...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, at.Slot, err)
 	}
-	if !bytes.Equal(replay.parent.Blockhash[:], at.Blockhash[:]) {
-		return nil, fmt.Errorf("%w: rebuilt bank at slot %d has another blockhash", errHistoryCannotAnswer, at.Slot)
+	if err := sysvars.ValidateForExecution(); err != nil {
+		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, at.Slot, err)
 	}
-	tail.forgetUnsettledFeatures(featureKeys, featureAccounts)
+	clock, _ := sysvars.Clock()
+	if schedule.SlotsPerEpoch == 0 || clock.Slot != at.Slot || clock.Epoch != epoch {
+		return nil, fmt.Errorf("%w: bank at slot %d: clock or epoch does not match slot", errHistoryCannotAnswer, at.Slot)
+	}
+
+	f := features.NewFeaturesDefault()
+	for _, g := range ef.activated {
+		if g.activatedAt <= at.Slot {
+			f.EnableFeature(g.gate, g.activatedAt)
+		}
+	}
+	applyAlpenglowRuntimeFeatureOverrides(f, at.Slot)
+
+	stakes, err := q.epochStakesSnapshot(q.Persisted, at.Slot, epoch, schedule.GetEpoch(q.Persisted.ManifestParentSlot))
+	if err != nil {
+		return nil, fmt.Errorf("%w: bank at slot %d: %v", errHistoryCannotAnswer, at.Slot, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bank := &ChainTipSnapshot{
+		Slot:                   at.Slot,
+		Bankhash:               solana.Hash(at.Bankhash),
+		LastBlockhash:          solana.Hash(at.Blockhash),
+		BlockHeight:            at.BlockHeight,
+		LatestEvictedBlockhash: evicted,
+		Features:               f,
+		PrevFeeGovernor:        fees,
+		BankSysvars:            sysvars,
+		EpochStakes:            stakes.Stakes,
+		TotalEpochStake:        stakes.TotalStake,
+	}
+	ltHash := &lthash.LtHash{}
+	ltHash.InitWithHash(zeroHistoryLtHash[:])
+	parent := &sealevel.SlotCtx{
+		Slot:                   bank.Slot,
+		Epoch:                  epoch,
+		FinalBankhash:          bank.Bankhash[:],
+		AcctsLtHash:            ltHash,
+		VoteTimestamps:         make(map[solana.PublicKey]sealevel.BlockTimestamp),
+		VoteAccts:              bank.EpochStakes,
+		TotalEpochStake:        bank.TotalEpochStake,
+		LatestEvictedBlockhash: bank.LatestEvictedBlockhash,
+		FeeRateGovernor:        bank.PrevFeeGovernor,
+		NumSignatures:          at.NumSignatures,
+		Blockhash:              bank.LastBlockhash,
+		Features:               bank.Features,
+	}
+	replay := &CheckpointReplay{
+		db: q.DB, tail: tail, epochSchedule: schedule, workers: max(1, workers),
+		statuses: NewTransactionStatusCache(), hashes: &persistedTracker{},
+		bank: bank, parent: parent, parentSysvars: bank.BankSysvars, blockHeight: bank.BlockHeight, epoch: epoch,
+	}
+	if historyBankCheck {
+		if difference := q.checkHistoryBank(ctx, replay, source, at, schedule, bankKeys, bankAccounts); difference != "" {
+			return nil, fmt.Errorf("%w: bank at slot %d built directly differs from the record path: %s", errHistoryCannotAnswer, at.Slot, difference)
+		}
+	}
 	return replay, nil
 }
 

@@ -14,6 +14,8 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/epochstakes"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
@@ -91,19 +93,42 @@ type CheckpointQuerier struct {
 	historyDeclined, historyDisagreed atomic.Int64
 	// lastHistoryRefusal is the latest reason (a string), for diagnosis.
 	lastHistoryRefusal atomic.Value
-	// featureAccounts caches the feature gate accounts per epoch
+	// epochFeatures caches decoded feature gate state per epoch
 	// (history_query.go).
-	featuresMu      sync.Mutex
-	featureKeys     []solana.PublicKey
-	featureAccounts map[uint64][]*accounts.Account
+	featuresMu    sync.Mutex
+	featureKeys   []solana.PublicKey
+	epochFeatures map[uint64]*cachedEpochFeatures
+	// epochStakes caches the decoded epoch stakes per stake generation
+	// (epoch+1), used only while the persisted bytes are still the same.
+	stakesMu    sync.Mutex
+	epochStakes map[uint64]cachedEpochStakes
 	// newest is the view of the durable store at its newest fold boundary,
 	// kept while the store's committed state is at newestVersion
 	// (newestView).
 	newestMu      sync.Mutex
 	newest        *accountsdb.CheckpointView
 	newestVersion uint64
+	// bankChecks counts the banks compared with the reference path
+	// (MITHRIL_HISTORY_BANK_CHECK), bankCheckDiffered those that differed.
+	bankChecks, bankCheckDiffered atomic.Int64
 	// lastHistoryDisagreement is the latest result that did not match.
 	lastHistoryDisagreement atomic.Value
+}
+
+type activatedFeatureGate struct {
+	gate        features.FeatureGate
+	activatedAt uint64
+}
+
+type cachedEpochFeatures struct {
+	settledKeys  []solana.PublicKey
+	settledAccts []*accounts.Account
+	activated    []activatedFeatureGate
+}
+
+type cachedEpochStakes struct {
+	raw  []byte
+	snap epochstakes.Snapshot
 }
 
 // HistorySetup is where the time before execution goes in a query answered
