@@ -51,7 +51,7 @@ require (
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/btree v1.7.0
-	github.com/twmb/murmur3 v1.1.8
+	github.com/twmb/murmur3 v1.2.2
 	github.com/vbauerster/mpb/v8 v8.4.0
 	github.com/zeebo/blake3 v0.2.3
 	golang.org/x/crypto v0.47.0
