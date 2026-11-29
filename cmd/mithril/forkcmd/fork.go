@@ -45,8 +45,8 @@ const (
 // maxBody bounds one answer held in memory.
 var maxBody = 256 << 20
 
-// bundledPrograms ship inside Surfpool, which does not read them from its
-// datasource until they are reset.
+// bundledPrograms, and one mint, ship inside Surfpool, which does not read
+// them from its datasource until they are reset.
 var bundledPrograms = []string{
 	"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
 	"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -56,6 +56,7 @@ var bundledPrograms = []string{
 	"AddressLookupTab1e1111111111111111111111111",
 	"Config1111111111111111111111111111111111111",
 	"Stake11111111111111111111111111111111111111",
+	"So11111111111111111111111111111111111111112", // the wrapped SOL mint
 }
 
 type options struct {
