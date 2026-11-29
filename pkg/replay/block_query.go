@@ -98,10 +98,21 @@ func (q *CheckpointQuerier) folded(slot uint64) error {
 		// The first fold after a start has no checkpoint before it, but
 		// account history may still cover the slot.
 		if store := q.DB.History(); store != nil {
-			if _, bankErr := store.BankAt(slot); bankErr == nil {
+			_, bankErr := store.BankAt(slot)
+			if bankErr == nil {
 				return nil
-			} else if from, through, ok := store.Range(); ok && errors.Is(bankErr, history.ErrNoBank) && slot >= from && slot <= through {
-				return ErrNoBlockAtSlot
+			}
+			// No bank record is not yet "no block": a fold kept without
+			// its bank records has none for real blocks either. The slot
+			// was skipped only when the records around it say so.
+			if errors.Is(bankErr, history.ErrNoBank) {
+				skipped, skipErr := store.Skipped(slot)
+				if skipErr != nil {
+					return skipErr
+				}
+				if skipped {
+					return ErrNoBlockAtSlot
+				}
 			}
 		}
 	}
@@ -196,6 +207,9 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64, 
 	parent, err := store.BankAt(target.Parent)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
+	}
+	if err := followsByHeight(parent, target); err != nil {
+		return nil, err
 	}
 	// The header itself is all in account history. Only the list of
 	// signatures needs the block's shreds, which the node may no longer
@@ -481,4 +495,16 @@ func (q *CheckpointQuerier) checkWrites(ctx context.Context, from *historyStart,
 		}
 	}
 	return len(keys), nil
+}
+
+// followsByHeight checks that next is the block right after prev: a bank
+// record written after a fold kept without its bank records could name the
+// block before that fold as its parent, and nothing may be answered from, or
+// executed on, a parent that is not the block's own.
+func followsByHeight(prev, next history.SlotBank) error {
+	if prev.BlockHeight+1 != next.BlockHeight {
+		return fmt.Errorf("%w: the bank record of slot %d (height %d) names slot %d (height %d) as its parent, which is not the block before it",
+			errHistoryCannotAnswer, next.Slot, next.BlockHeight, prev.Slot, prev.BlockHeight)
+	}
+	return nil
 }

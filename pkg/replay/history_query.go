@@ -114,15 +114,23 @@ func historyBlockhashQueue(h *historyAccounts, parent history.SlotBank) ([]histo
 		if at.Parent == 0 || at.Parent >= at.Slot {
 			return nil, [32]byte{}, fmt.Errorf("%w: bank record of slot %d names no parent", errHistoryCannotAnswer, at.Slot)
 		}
-		if at.Parent <= chunk.Slot {
-			if at.Parent != chunk.Slot {
-				return nil, [32]byte{}, fmt.Errorf("%w: bank records skip the chunk boundary %d", errHistoryCannotAnswer, chunk.Slot)
-			}
+		if at.Parent <= chunk.Slot && at.Parent != chunk.Slot {
+			return nil, [32]byte{}, fmt.Errorf("%w: bank records skip the chunk boundary %d", errHistoryCannotAnswer, chunk.Slot)
+		}
+		// Every step back must reach the block right before: a record
+		// whose parent is further back would leave blockhashes out of the
+		// queue.
+		before, err := h.store.BankAt(at.Parent)
+		if err != nil {
+			return nil, [32]byte{}, fmt.Errorf("%w: bank record before slot %d: %v", errHistoryCannotAnswer, at.Slot, err)
+		}
+		if err := followsByHeight(before, at); err != nil {
+			return nil, [32]byte{}, err
+		}
+		if at.Parent == chunk.Slot {
 			break
 		}
-		if at, err = h.store.BankAt(at.Parent); err != nil {
-			return nil, [32]byte{}, fmt.Errorf("%w: bank record before slot %d: %v", errHistoryCannotAnswer, later[len(later)-1].Slot, err)
-		}
+		at = before
 	}
 	queue, evicted := blockhashQueueAfter(chunk, later)
 	if len(queue) == 0 {
@@ -496,6 +504,9 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 	parent, err := store.BankAt(target.Parent)
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
+	}
+	if err := followsByHeight(parent, target); err != nil {
+		return nil, err
 	}
 
 	lap(&parts.Records, &mark)
