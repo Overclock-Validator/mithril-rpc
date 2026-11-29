@@ -691,9 +691,10 @@ name = "mithril"
     # per transaction query, block_replay_workers per whole block). Reads,
     # simulations, block times and headers do not take a turn.
     # Leave both this and block_replay_workers at 1 unless the host has
-    # cores to spare beyond what replay uses: in one catch-up test with four
-    # clients asking for whole blocks nonstop, 4 here answered four times as
-    # many blocks and made the node's own replay about 30% slower.
+    # cores to spare beyond what replay uses: in one short catch-up test with
+    # four clients asking for whole blocks nonstop and four more reading and
+    # simulating, 4 here answered about three times as many blocks a second
+    # and made the node's own replay about 30% slower.
     # concurrent_replays = 0
 
 # ============================================================================
