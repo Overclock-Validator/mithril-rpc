@@ -472,3 +472,29 @@ func TestTailTransactionHoldsATurn(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, replayer.turnsTaken)
 }
+
+// Accounts handed to the querier come from one state: once a fold or fork
+// switch has overtaken the read, a further read is an error, so the querier
+// never executes on accounts of two states.
+func TestTailBlockStopsReadingOnceTheStateChanged(t *testing.T) {
+	b, _ := newTailBank(t)
+	payer := b.payer.PublicKey()
+	var before, after error
+	_ = b.server.BankViews().Do(context.Background(), bankview.Finalized, 0, func(r *bankview.Read) error {
+		view, _, ok := unfoldedSlot(r, 14)
+		if !ok {
+			return nil // a retry after the change below
+		}
+		block, ok, err := tailBlock(context.Background(), r, view)
+		require.NoError(t, err)
+		require.True(t, ok)
+		_, before = block.Accounts(context.Background(), 12, []solana.PublicKey{payer})
+		// A fork switch: the working set moves to another generation.
+		b.accts.ws.Add(30, nil)
+		b.accts.ws.EvictFrom(30)
+		_, after = block.Accounts(context.Background(), 12, []solana.PublicKey{payer})
+		return after
+	})
+	require.NoError(t, before)
+	require.ErrorIs(t, after, errTailReadChanged)
+}

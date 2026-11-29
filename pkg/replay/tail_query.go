@@ -277,12 +277,16 @@ func (q *CheckpointQuerier) TailStatus(ctx context.Context, tb *TailBlock, signa
 	// No recorded outcome: the transaction is executed again, which takes a
 	// turn. With hints on this is rare, so the turn is taken here and not by
 	// every status call.
-	release, err := q.AcquireTurn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	result, err := q.ReplayTailTransaction(ctx, tb, signature)
-	release()
+	result, err := func() (*TransactionReplay, error) {
+		release, err := q.AcquireTurn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Deferred: the caller recovers a panic of this run, and a turn
+		// not given back would stall every later query.
+		defer release()
+		return q.ReplayTailTransaction(ctx, tb, signature)
+	}()
 	if errors.Is(err, ErrTransactionNotInBlock) {
 		return nil, nil
 	}

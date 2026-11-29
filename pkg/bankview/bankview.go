@@ -615,6 +615,13 @@ func (p *Publisher) begin(level Level) (r *Read, ok bool, err error) {
 	return &Read{View: view, Level: served, accounts: snap.accounts, gen: gen, epoch: epoch, durable: through, recent: snap.recent}, true, nil
 }
 
+// Valid reports whether the state this read started on is still the node's:
+// no fork switch and no fold since. Everything read before a call that
+// returns true came from that one state. Do checks it after fn returns; a
+// caller that executes on what it reads checks it after each read, so it
+// never runs on accounts from two different states.
+func (r *Read) Valid() bool { return r.valid() }
+
 func (r *Read) valid() bool {
 	if r.accounts.Generation() != r.gen {
 		return false

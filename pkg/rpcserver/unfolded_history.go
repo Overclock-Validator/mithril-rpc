@@ -154,10 +154,25 @@ func tailBlock(ctx context.Context, r *bankview.Read, view *bankview.View) (*rep
 		Blockhash: view.Blockhash, PreviousBlockhash: parent.Blockhash,
 		ParentBank: bank, ParentNumSignatures: parent.NumSignatures,
 		Accounts: func(ctx context.Context, slot uint64, keys []solana.PublicKey) ([]*accounts.Account, error) {
-			return r.AccountsAtSlot(ctx, keys, slot, bankview.NoDataLimit)
+			found, err := r.AccountsAtSlot(ctx, keys, slot, bankview.NoDataLimit)
+			if err != nil {
+				return nil, err
+			}
+			// The querier executes on these accounts, on goroutines of
+			// its own. A fold or fork switch since the read began would
+			// mix two states: the run is stopped here with an error, and
+			// the read, no longer valid, is asked again.
+			if !r.Valid() {
+				return nil, errTailReadChanged
+			}
+			return found, nil
 		},
 	}, true, nil
 }
+
+// errTailReadChanged stops a tail query whose bank view read is no longer
+// valid before it executes on accounts of two different states.
+var errTailReadChanged = errors.New("the node's state changed while an unfolded block was being read")
 
 // tailUnanswerable reports an error that means the tail cannot answer for a
 // block it does describe, as opposed to a failure: the block's shreds are
