@@ -30,6 +30,18 @@ func (rpcServer *RpcServer) requiresHTTPOnly() bool {
 	return rpcServer.transactionHistory != nil || rpcServer.transactionReplayer != nil || rpcServer.resultCache != nil
 }
 
+// JoinsOnShutdown reports whether Shutdown can stop this server and wait for
+// its handlers: true for the profiles that serve over HTTP only (transaction
+// history, signature statuses, answers by replay).
+func (rpcServer *RpcServer) JoinsOnShutdown() bool {
+	rpcServer.lifecycleMu.Lock()
+	defer rpcServer.lifecycleMu.Unlock()
+	if rpcServer.lifecycle != nil {
+		return rpcServer.lifecycle.httpOnly
+	}
+	return rpcServer.requiresHTTPOnly()
+}
+
 type rpcServerLifecycle struct {
 	server        *http.Server
 	serveDone     chan struct{}

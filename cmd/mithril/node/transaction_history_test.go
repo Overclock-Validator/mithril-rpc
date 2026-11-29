@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/rpcserver"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
@@ -98,4 +99,25 @@ func TestTransactionHistoryNodeOwnership(t *testing.T) {
 	_, err = store.Snapshot()
 	require.ErrorIs(t, err, transactionhistory.ErrClosed)
 	require.Error(t, server.Start(), "closed history server must not start again")
+}
+
+// A node that answers past queries by replay stores no transaction history
+// and no results, yet its RPC handlers read the accounts store: the server is
+// stopped, and its handlers joined, before the caller closes that store.
+func TestReplayOnlyRPCStopsBeforeStoresClose(t *testing.T) {
+	server := rpcserver.NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 32}, solana.Hash{1})
+	server.InitTransactionReplayer(&replay.CheckpointQuerier{})
+	require.NoError(t, server.Start())
+	joined, err := stopNodeOptionalRPC(server, nil, nil, nil)
+	require.True(t, joined)
+	require.NoError(t, err)
+	require.Error(t, server.Start(), "a stopped server must not serve again")
+
+	// The default profile keeps its existing exit: nothing to join.
+	plain := rpcserver.NewRpcServer(nil, 0, &sealevel.SysvarEpochSchedule{SlotsPerEpoch: 32}, solana.Hash{1})
+	require.NoError(t, plain.Start())
+	joined, err = stopNodeOptionalRPC(plain, nil, nil, nil)
+	require.True(t, joined)
+	require.NoError(t, err)
+	require.NoError(t, plain.Start(), "the default profile was not shut down")
 }
