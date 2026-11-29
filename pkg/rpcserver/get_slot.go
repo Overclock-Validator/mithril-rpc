@@ -12,6 +12,11 @@ func (rpcServer *RpcServer) GetSlot(ctx context.Context, p jsonrpc.RawParams) (u
 	if err != nil {
 		return 0, err
 	}
+	if bank, err := rpcServer.pinnedBank(ctx, conf); err != nil {
+		return 0, err
+	} else if bank != nil {
+		return bank.Slot, nil
+	}
 	view, err := rpcServer.currentView(ctx, conf)
 	if err != nil {
 		return 0, err

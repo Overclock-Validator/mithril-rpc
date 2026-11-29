@@ -29,5 +29,5 @@ func TestGetEpochInfoUsesRootedBankForFinalized(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(432123), got.AbsoluteSlot)
 	require.Equal(t, uint64(431900), got.BlockHeight)
-	require.Equal(t, uint64(1900), got.TransactionCount)
+	require.Equal(t, uint64(1900), *got.TransactionCount)
 }
