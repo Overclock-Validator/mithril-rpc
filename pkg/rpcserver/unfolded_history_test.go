@@ -3,6 +3,7 @@ package rpcserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	"github.com/Overclock-Validator/mithril/pkg/txstatus"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +31,17 @@ func newUnfoldedBank(t *testing.T) (*simBank, *pastBankReplayer) {
 	}
 	b.accts.ws.Add(12, append(simBankSysvars(t, 12, b.older), payer(8_000_000_000)))
 	b.accts.ws.Add(14, append(simBankSysvars(t, 14, b.older), payer(7_000_000_000)))
+	publishUnfoldedViews(t, b, true)
+	// Account history holds nothing of these slots: asking it is a miss.
+	replayer := &pastBankReplayer{bank: &replay.HistoryBank{Bank: &replay.ChainTipSnapshot{Slot: 1}}}
+	b.server.InitTransactionReplayer(replayer)
+	return b, replayer
+}
+
+// publishUnfoldedViews publishes the fixture's banks. rootReplayed is false
+// for a node that started from the bank at slot 10 and did not replay it.
+func publishUnfoldedViews(t *testing.T, b *simBank, rootReplayed bool) {
+	t.Helper()
 	feats := features.NewFeaturesDefault()
 	feats.EnableFeature(features.FormalizeLoadedTransactionDataSize, 0)
 	views := b.server.BankViews()
@@ -45,16 +58,12 @@ func newUnfoldedBank(t *testing.T) (*simBank, *pastBankReplayer) {
 		// As replay publishes a bank: its signature count and the
 		// signatures of its block (tailSignature of the slot, and one every
 		// block shares the first bytes of).
-		v.Replayable, v.NumSignatures = true, slot
+		v.Replayable, v.NumSignatures = rootReplayed || slot != 10, slot
 		own := tailSignatureOf(slot)
 		v.SignaturePrefixes = []uint64{bankview.SignaturePrefix(sharedPrefixSignature[:]), bankview.SignaturePrefix(own[:])}
 		views.PublishProcessed(v)
 	}
 	views.MarkFinalized(14)
-	// Account history holds nothing of these slots: asking it is a miss.
-	replayer := &pastBankReplayer{bank: &replay.HistoryBank{Bank: &replay.ChainTipSnapshot{Slot: 1}}}
-	b.server.InitTransactionReplayer(replayer)
-	return b, replayer
 }
 
 // A simulation on a finalized slot the node has not folded yet runs on that
@@ -173,6 +182,15 @@ type tailReplayer struct {
 	notHeld     map[uint64]bool // slots whose shreds are gone
 	historyAsks int
 	statusAsks  int
+	panics      bool
+	// turnsTaken counts AcquireTurn calls; turnsHeld those not released.
+	turnsTaken, turnsHeld int
+}
+
+func (f *tailReplayer) AcquireTurn(context.Context) (func(), error) {
+	f.turnsTaken++
+	f.turnsHeld++
+	return func() { f.turnsHeld-- }, nil
 }
 
 func (f *tailReplayer) holdsSignature(block *replay.TailBlock, signature solana.Signature) bool {
@@ -180,6 +198,12 @@ func (f *tailReplayer) holdsSignature(block *replay.TailBlock, signature solana.
 }
 
 func (f *tailReplayer) ReplayTailTransaction(_ context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionReplay, error) {
+	if f.panics {
+		panic("torn read")
+	}
+	if f.turnsHeld == 0 {
+		return nil, errors.New("replayed without a turn")
+	}
 	f.blocks = append(f.blocks, block)
 	if f.notHeld[block.Slot] {
 		return nil, replay.ErrTailBlockNotHeld
@@ -385,4 +409,66 @@ func TestGetTransactionAsksTheTailFirst(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got)
 	require.Equal(t, 1, replayer.historyAsks)
+}
+
+// The first block after a start runs on a bank the node did not replay, so
+// the views cannot describe it to the querier. A transaction it may hold is
+// "not available", never "not found": account history cannot know an
+// unfolded block.
+func TestTailLookupFailsForABlockItCannotDescribe(t *testing.T) {
+	b, replayer := newTailBank(t)
+	publishUnfoldedViews(t, b, false)
+
+	_, err := b.server.tailTransaction(context.Background(), tailSignatureOf(12))
+	require.ErrorIs(t, err, errTailUndescribed)
+	require.Empty(t, replayer.blocks)
+	_, err = b.server.replayedTransaction(context.Background(), tailSignatureOf(12), blockHistoryConfig{encoding: "json"})
+	require.Error(t, err)
+	require.Zero(t, replayer.historyAsks, "account history was asked about a block it cannot know")
+
+	results := make([]txstatus.CachedResult, 1)
+	_, _, err = b.server.tailStatuses(context.Background(), []solana.Signature{tailSignatureOf(12)}, results)
+	require.ErrorIs(t, err, errTailUndescribed)
+
+	// The next block's parent was replayed: it is answered as usual.
+	got, err := b.server.tailTransaction(context.Background(), tailSignatureOf(14))
+	require.NoError(t, err)
+	require.EqualValues(t, 14, got.Slot)
+}
+
+// When the node's state changes during every attempt the tail was not
+// looked in: a lookup then fails to be retried, it does not answer "not
+// found". A panic in a tail run is an error too, not the end of the request.
+func TestTailLookupDoesNotGuessWhenTheReadKeepsChanging(t *testing.T) {
+	b, replayer := newTailBank(t)
+	// A generation the published banks were not made for: every read
+	// attempt is refused.
+	b.accts.ws.Add(30, nil)
+	b.accts.ws.EvictFrom(30)
+	_, err := b.server.tailTransaction(context.Background(), tailSignatureOf(12))
+	require.ErrorIs(t, err, bankview.ErrInconsistent)
+	results := make([]txstatus.CachedResult, 1)
+	_, known, err := b.server.tailStatuses(context.Background(), []solana.Signature{tailSignatureOf(12)}, results)
+	require.ErrorIs(t, err, bankview.ErrInconsistent)
+	require.False(t, known)
+	require.False(t, results[0].Found)
+	require.Empty(t, replayer.blocks)
+
+	b2, replayer2 := newTailBank(t)
+	replayer2.panics = true
+	_, err = b2.server.tailTransaction(context.Background(), tailSignatureOf(12))
+	require.ErrorContains(t, err, "unfolded tail query failed")
+}
+
+// The execution turn is taken before the querier runs and given back after.
+func TestTailTransactionHoldsATurn(t *testing.T) {
+	b, replayer := newTailBank(t)
+	_, err := b.server.tailTransaction(context.Background(), tailSignatureOf(12))
+	require.NoError(t, err)
+	require.Equal(t, 1, replayer.turnsTaken)
+	require.Zero(t, replayer.turnsHeld)
+	// Nothing to execute: no turn is taken.
+	_, err = b.server.tailTransaction(context.Background(), solana.Signature{0x55})
+	require.NoError(t, err)
+	require.Equal(t, 1, replayer.turnsTaken)
 }

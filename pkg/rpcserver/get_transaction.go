@@ -84,6 +84,9 @@ type TransactionReplayer interface {
 	// with the earlier ones it depends on.
 	// The same answers for a finalized block that is not folded yet, which
 	// the bank views describe (unfolded_history.go).
+	// AcquireTurn waits for an execution turn; ReplayTailBlock and
+	// ReplayTailTransaction are called with one held.
+	AcquireTurn(ctx context.Context) (release func(), err error)
 	ReplayTailBlock(ctx context.Context, block *replay.TailBlock) (*replay.BlockReplay, error)
 	TailBlockSignatures(block *replay.TailBlock) ([]solana.Signature, error)
 	ReplayTailTransaction(ctx context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionReplay, error)

@@ -3,10 +3,12 @@ package rpcserver
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	"github.com/Overclock-Validator/mithril/pkg/bankview"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/replay"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/txstatus"
@@ -170,7 +172,19 @@ func tailUnanswerable(err error) bool {
 // nil, nil when the slot is not one the tail can answer for.
 func (server *RpcServer) tailReplayedBlock(ctx context.Context, slot uint64, execute bool) (*replay.BlockReplay, error) {
 	var result *replay.BlockReplay
-	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				mlog.Log.Errorf("unfolded block query at slot %d panicked: %v", slot, p)
+				err = fmt.Errorf("unfolded block query failed: %v", p)
+			}
+		}()
 		result = nil
 		view, _, ok := unfoldedSlot(r, slot)
 		if !ok {
@@ -181,6 +195,11 @@ func (server *RpcServer) tailReplayedBlock(ctx context.Context, slot uint64, exe
 			return err
 		}
 		if execute {
+			if release == nil {
+				if release, err = server.transactionReplayer.AcquireTurn(ctx); err != nil {
+					return err
+				}
+			}
 			got, err := server.transactionReplayer.ReplayTailBlock(ctx, block)
 			if err != nil {
 				if tailUnanswerable(err) {
@@ -219,7 +238,16 @@ func (server *RpcServer) tailReplayedBlock(ctx context.Context, slot uint64, exe
 // finalized block. It returns nil, nil when no such block holds it.
 func (server *RpcServer) tailTransaction(ctx context.Context, signature solana.Signature) (*replay.TransactionReplay, error) {
 	var result *replay.TransactionReplay
-	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+	// The turn is taken lazily, before the first read that finds a block to
+	// execute, and kept across retries: the wait behind other queries is
+	// then not spent inside a read that a fold would discard.
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	answered, err := server.readFinalizedTailStrict(ctx, func(r *bankview.Read) error {
 		result = nil
 		var failure error
 		r.TailWithSignature(signature[:], func(view *bankview.View, _ int) bool {
@@ -229,7 +257,16 @@ func (server *RpcServer) tailTransaction(ctx context.Context, signature solana.S
 				return false
 			}
 			if !ok {
-				return true
+				failure = errTailUndescribed
+				return false
+			}
+			if release == nil {
+				// Waiting here can outlast the read; it is then retried
+				// with the turn already held.
+				if release, err = server.transactionReplayer.AcquireTurn(ctx); err != nil {
+					failure = err
+					return false
+				}
 			}
 			got, err := server.transactionReplayer.ReplayTailTransaction(ctx, block, signature)
 			switch {
@@ -258,7 +295,7 @@ func (server *RpcServer) tailTransaction(ctx context.Context, signature solana.S
 // known is false when the node has no finalized tail to look in.
 func (server *RpcServer) tailStatuses(ctx context.Context, signatures []solana.Signature, results []txstatus.CachedResult) (contextSlot uint64, known bool, err error) {
 	found := make([]txstatus.CachedResult, len(signatures))
-	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+	answered, err := server.readFinalizedTailStrict(ctx, func(r *bankview.Read) error {
 		clear(found)
 		contextSlot = r.View.Slot
 		for i, signature := range signatures {
@@ -273,7 +310,8 @@ func (server *RpcServer) tailStatuses(ctx context.Context, signatures []solana.S
 					return false
 				}
 				if !ok {
-					return true
+					failure = errTailUndescribed
+					return false
 				}
 				status, err := server.transactionReplayer.TailStatus(ctx, block, signature)
 				if err != nil {
@@ -301,6 +339,36 @@ func (server *RpcServer) tailStatuses(ctx context.Context, signatures []solana.S
 		}
 	}
 	return contextSlot, true, nil
+}
+
+// errTailUndescribed means a finalized block that is not folded yet lists a
+// transaction under the signature's first bytes, but the bank views cannot
+// describe that block to the querier (its parent's bank is one the node
+// started from, not one it replayed). The block may hold the transaction,
+// so the answer is "not available", never "not found".
+var errTailUndescribed = errors.New("an unfolded block that may hold the transaction cannot be replayed yet")
+
+// readFinalizedTailStrict is readFinalizedTail for a question whose "no" the
+// caller reports as "does not exist": when the node's state changed during
+// every attempt the tail was not looked in, and that is an error to retry,
+// not a no. A node that has published no finalized bank has no unfolded
+// finalized block, which is a true no. A panic in fn is turned into an
+// error: fn executes on a working set that a fold may tear under it, and
+// such a run is discarded and asked again, not allowed to end the request.
+func (server *RpcServer) readFinalizedTailStrict(ctx context.Context, fn func(*bankview.Read) error) (answered bool, err error) {
+	err = server.bankViews.Do(ctx, bankview.Finalized, 0, func(r *bankview.Read) (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				mlog.Log.Errorf("unfolded tail query panicked: %v", p)
+				err = fmt.Errorf("unfolded tail query failed: %v", p)
+			}
+		}()
+		return fn(r)
+	})
+	if errors.Is(err, bankview.ErrNotReady) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // readFinalizedTail runs fn in a read of the finalized bank, for answering

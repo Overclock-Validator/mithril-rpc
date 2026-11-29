@@ -132,17 +132,12 @@ func (q *CheckpointQuerier) tailReady() error {
 
 // ReplayTailBlock is ReplayBlock for a finalized block that is not folded
 // yet. Every account the run wrote is checked against the working set's
-// state of the slot.
+// state of the slot. The caller holds an execution turn (AcquireTurn).
 func (q *CheckpointQuerier) ReplayTailBlock(ctx context.Context, tb *TailBlock) (*BlockReplay, error) {
 	if err := q.tailReady(); err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	if err := q.takeTurn(ctx); err != nil {
-		return nil, err
-	}
-	defer q.endTurn()
-	queued := time.Since(start)
 	from, err := q.startFromTail(ctx, tb, q.blockWorkers())
 	if err != nil {
 		return nil, err
@@ -152,8 +147,20 @@ func (q *CheckpointQuerier) ReplayTailBlock(ctx context.Context, tb *TailBlock) 
 		return nil, err
 	}
 	result.FromHistory = false
-	result.Queued, result.Total = queued, time.Since(start)
+	result.Total = time.Since(start)
 	return result, nil
+}
+
+// AcquireTurn waits for one of the querier's execution turns and returns the
+// function that gives it back. ReplayTailBlock and ReplayTailTransaction run
+// inside a bank view read, which is discarded if the node's state changes
+// while it is open; their caller takes the turn first, so the wait behind
+// other queries is not spent inside that read.
+func (q *CheckpointQuerier) AcquireTurn(ctx context.Context) (func(), error) {
+	if err := q.takeTurn(ctx); err != nil {
+		return nil, err
+	}
+	return q.endTurn, nil
 }
 
 // TailBlockSignatures returns the signatures of an unfolded finalized block
@@ -183,20 +190,16 @@ func (q *CheckpointQuerier) TailBlockSignatures(tb *TailBlock) ([]solana.Signatu
 // finalized block that is not folded yet. With the hints the node recorded
 // when it executed the block, only the transaction's cone runs; without
 // them the whole block does. It returns ErrTransactionNotInBlock when the
-// block does not hold the signature.
+// block does not hold the signature. The caller holds an execution turn
+// (AcquireTurn).
 func (q *CheckpointQuerier) ReplayTailTransaction(ctx context.Context, tb *TailBlock, signature solana.Signature) (*TransactionReplay, error) {
 	if err := q.tailReady(); err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	if err := q.takeTurn(ctx); err != nil {
-		return nil, err
-	}
-	defer q.endTurn()
-	queued := time.Since(start)
 	finish := func(result *TransactionReplay) *TransactionReplay {
 		result.FromHistory = false
-		result.Queued, result.Total = queued, time.Since(start)
+		result.Total = time.Since(start)
 		return result
 	}
 	if !q.NoHints {
@@ -271,7 +274,15 @@ func (q *CheckpointQuerier) TailStatus(ctx context.Context, tb *TailBlock, signa
 			}
 		}
 	}
+	// No recorded outcome: the transaction is executed again, which takes a
+	// turn. With hints on this is rare, so the turn is taken here and not by
+	// every status call.
+	release, err := q.AcquireTurn(ctx)
+	if err != nil {
+		return nil, err
+	}
 	result, err := q.ReplayTailTransaction(ctx, tb, signature)
+	release()
 	if errors.Is(err, ErrTransactionNotInBlock) {
 		return nil, nil
 	}

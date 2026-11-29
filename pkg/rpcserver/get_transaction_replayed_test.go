@@ -45,6 +45,10 @@ func (f fakeTransactionReplayer) BlockHeader(context.Context, uint64) (*replay.B
 	return nil, replay.ErrSlotNotCheckpointed
 }
 
+func (f fakeTransactionReplayer) AcquireTurn(context.Context) (func(), error) {
+	return func() {}, nil
+}
+
 func (f fakeTransactionReplayer) ReplayTailBlock(context.Context, *replay.TailBlock) (*replay.BlockReplay, error) {
 	return nil, replay.ErrTailBlockNotHeld
 }
