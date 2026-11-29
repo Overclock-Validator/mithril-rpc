@@ -103,7 +103,7 @@ func TestReplayHintsLeaveUnresolvedNonceTransactionsAlone(t *testing.T) {
 func TestReplayHintsAreBoundToTheBlock(t *testing.T) {
 	store := &replayHints
 	recorder := &hintRecorder{
-		commits:  []hintCommit{{solana.Signature{1}, []solana.PublicKey{{9}}}, {solana.Signature{2}, []solana.PublicKey{{8}}}},
+		commits:  []hintCommit{{signature: solana.Signature{1}, touched: []solana.PublicKey{{9}}}, {signature: solana.Signature{2}, touched: []solana.PublicKey{{8}}}},
 		outcomes: []hintOutcome{{solana.Signature{1}, false, 12, nil}, {solana.Signature{2}, true, 3, nil}, {solana.Signature{3}, true, 1, nil}},
 	}
 	store.put(999_000_001, &recordedHints{blockhash: [32]byte{7}, recorder: recorder})

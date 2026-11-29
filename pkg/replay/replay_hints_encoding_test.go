@@ -177,7 +177,7 @@ func TestReplayHintSinkReceivesSealedHints(t *testing.T) {
 	recorder.outcomes = append(recorder.outcomes,
 		hintOutcome{signature: block.Transactions[0].Signatures[0], kcu: 301},
 		hintOutcome{signature: failed.Signatures[0], failed: true, kcu: 9, err: newReplayHintError(hintTestErrors()[0])})
-	recorder.commits = append(recorder.commits, hintCommit{block.Transactions[0].Signatures[0], []solana.PublicKey{{4}}})
+	recorder.commits = append(recorder.commits, hintCommit{signature: block.Transactions[0].Signatures[0], touched: []solana.PublicKey{{4}}})
 
 	var got []byte
 	SetReplayHintSink(func(slot uint64, blockhash [32]byte, encoded []byte) {

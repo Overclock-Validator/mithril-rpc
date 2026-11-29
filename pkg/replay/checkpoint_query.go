@@ -14,6 +14,7 @@ import (
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/Overclock-Validator/mithril/pkg/sealevel"
 	"github.com/Overclock-Validator/mithril/pkg/state"
 	"github.com/Overclock-Validator/mithril/pkg/transactionhistory"
@@ -219,6 +220,9 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 			q.lastHistoryDisagreement.Store(fmt.Sprintf("slot %d %s: %v", slot, signature, err))
 		}
 		q.lastHistoryRefusal.Store(err.Error())
+		// The fold replay that answers instead takes seconds, not
+		// milliseconds: say why, so a slow query can be explained.
+		mlog.Log.FileOnlyf("transaction query: slot %d %s not answered from account history, replaying its fold: %v", slot, signature, err)
 	}
 	attempt := q.attempt
 	if q.KeepFolds > 0 {

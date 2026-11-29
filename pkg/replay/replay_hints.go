@@ -2,6 +2,7 @@ package replay
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,13 @@ type txHint struct {
 	// touched lists the non-payer writable accounts a successful transaction
 	// changed.
 	touched []solana.PublicKey
+	// positions, on a hint this node recorded, gives each touched account's
+	// position among the transaction's accounts as it executed (static keys,
+	// then the writable and the read-only lookup-table addresses). The
+	// stored encoding names accounts this way, and the block's own
+	// transaction may not have its lookups resolved when hints are stored.
+	// Nil when not recorded.
+	positions []uint8
 	// err is a failed transaction's error as the node's replay reported it,
 	// or nil when it was not recorded.
 	err *ReplayHintError
@@ -80,6 +88,7 @@ type hintRecorder struct {
 type hintCommit struct {
 	signature solana.Signature
 	touched   []solana.PublicKey
+	positions []uint8
 }
 
 type hintOutcome struct {
@@ -108,15 +117,15 @@ func (recorded *recordedHints) build() *blockHints {
 		}
 		recorder.mu.Lock()
 		defer recorder.mu.Unlock()
-		touched := make(map[solana.Signature][]solana.PublicKey, len(recorder.commits))
+		touched := make(map[solana.Signature]hintCommit, len(recorder.commits))
 		for _, commit := range recorder.commits {
-			touched[commit.signature] = commit.touched
+			touched[commit.signature] = commit
 		}
 		hints := &blockHints{blockhash: recorded.blockhash, bySig: make(map[solana.Signature]txHint, len(recorder.outcomes))}
 		for _, outcome := range recorder.outcomes {
 			hint := txHint{failed: outcome.failed, kcu: outcome.kcu, err: outcome.err}
 			if !outcome.failed {
-				hint.touched = touched[outcome.signature]
+				hint.touched, hint.positions = touched[outcome.signature].touched, touched[outcome.signature].positions
 			}
 			hints.bySig[outcome.signature] = hint
 		}
@@ -130,7 +139,9 @@ func (recorded *recordedHints) build() *blockHints {
 type hintUse struct {
 	hints    *blockHints
 	violated atomic.Bool
-	skipped  atomic.Int64
+	// why is the first disagreement noticed, for the error and the log.
+	why     atomic.Value
+	skipped atomic.Int64
 	// execute, when set, is a transaction to run even if it is a recorded
 	// failure: the caller wants its real result, not just its effects.
 	execute *solana.Signature
@@ -207,6 +218,12 @@ func blockHintUse(block *b.Block) *hintUse {
 // touchedWritable lists the non-payer writable accounts the transaction
 // changed, as its commit sees them.
 func touchedWritable(execCtx *sealevel.ExecutionCtx, visit func(solana.PublicKey) bool) {
+	touchedWritableAt(execCtx, func(_ int, key solana.PublicKey) bool { return visit(key) })
+}
+
+// touchedWritableAt is touchedWritable with each account's position among
+// the transaction's accounts.
+func touchedWritableAt(execCtx *sealevel.ExecutionCtx, visit func(int, solana.PublicKey) bool) {
 	txCtx := execCtx.TransactionContext
 	if txCtx == nil {
 		return
@@ -217,7 +234,7 @@ func touchedWritable(execCtx *sealevel.ExecutionCtx, visit func(solana.PublicKey
 			continue
 		}
 		if idx < len(accts.Touched) && accts.Touched[idx] {
-			if !visit(solana.PublicKey(accts.Accounts[idx].Key)) {
+			if !visit(idx, solana.PublicKey(accts.Accounts[idx].Key)) {
 				return
 			}
 		}
@@ -235,12 +252,18 @@ func replayHintsAtCommit(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionC
 	switch hints := slotCtx.ReplayHints.(type) {
 	case *hintRecorder:
 		var touched []solana.PublicKey
-		touchedWritable(execCtx, func(key solana.PublicKey) bool {
+		positions, placed := []uint8{}, true
+		touchedWritableAt(execCtx, func(idx int, key solana.PublicKey) bool {
 			touched = append(touched, key)
+			placed = placed && idx <= 255
+			positions = append(positions, uint8(idx))
 			return true
 		})
+		if !placed {
+			positions = nil
+		}
 		hints.mu.Lock()
-		hints.commits = append(hints.commits, hintCommit{signature, touched})
+		hints.commits = append(hints.commits, hintCommit{signature, touched, positions})
 		hints.mu.Unlock()
 	case *hintUse:
 		hint, known := hints.hints.bySig[signature]
@@ -248,7 +271,7 @@ func replayHintsAtCommit(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionC
 			return
 		}
 		if hint.failed {
-			hints.violated.Store(true)
+			hints.violate("%s committed, recorded as failed", signature)
 			return
 		}
 		touchedWritable(execCtx, func(key solana.PublicKey) bool {
@@ -257,7 +280,7 @@ func replayHintsAtCommit(slotCtx *sealevel.SlotCtx, execCtx *sealevel.ExecutionC
 					return true
 				}
 			}
-			hints.violated.Store(true)
+			hints.violate("%s changed %s, which its hint does not list", signature, key)
 			return false
 		})
 	}
@@ -283,10 +306,17 @@ func replayHintsAtOutcome(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, com
 	case *hintUse:
 		hint, known := hints.hints.bySig[signature]
 		if known && failed && !hint.failed {
-			hints.violated.Store(true)
+			hints.violate("%s failed (%v), recorded as succeeded", signature, txErr)
 		}
-		if hints.strict && !hints.knownFailure(tx) && (!known || failed != hint.failed || hint.kcu != int32(computeUnits/1000)+1) {
-			hints.violated.Store(true)
+		if hints.strict && !hints.knownFailure(tx) {
+			switch {
+			case !known:
+				hints.violate("%s has no hint", signature)
+			case failed != hint.failed:
+				hints.violate("%s failed=%v, recorded failed=%v", signature, failed, hint.failed)
+			case hint.kcu != int32(computeUnits/1000)+1:
+				hints.violate("%s consumed %d CU, recorded about %dk", signature, computeUnits, hint.kcu-1)
+			}
 		}
 	}
 }
@@ -307,6 +337,21 @@ func sealReplayHints(slotCtx *sealevel.SlotCtx, block *b.Block) {
 			(*sink)(block.Slot, block.Blockhash, encoded)
 		}
 	}
+}
+
+// violate marks the replay as disagreeing with its hints and keeps the first
+// reason.
+func (use *hintUse) violate(format string, args ...any) {
+	if use.violated.CompareAndSwap(false, true) {
+		use.why.Store(fmt.Sprintf(format, args...))
+	}
+}
+
+// disagreement is ErrReplayHintsDisagree for the block at slot, with the
+// first reason noticed.
+func (use *hintUse) disagreement(slot uint64) error {
+	why, _ := use.why.Load().(string)
+	return fmt.Errorf("slot %d: %w: %s", slot, ErrReplayHintsDisagree, why)
 }
 
 // knownFailure reports whether the node recorded that tx failed.

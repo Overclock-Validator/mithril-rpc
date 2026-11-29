@@ -323,7 +323,7 @@ func (r *CheckpointReplay) partial(block *b.Block, capture *blockMetadataCapture
 		return nil, fmt.Errorf("cone replay in slot %d: %w", block.Slot, err)
 	}
 	if use.violated.Load() {
-		return nil, fmt.Errorf("slot %d: %w", block.Slot, ErrReplayHintsDisagree)
+		return nil, use.disagreement(block.Slot)
 	}
 	return slotCtx, nil
 }

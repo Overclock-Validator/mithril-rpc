@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/mlog"
 	"github.com/gagliardetto/solana-go"
 )
 
@@ -224,6 +226,7 @@ func encodeReplayHints(block *b.Block, hints *blockHints) ([]byte, error) {
 	out = append(out, hints.blockhash[:]...)
 	out = binary.AppendUvarint(out, uint64(len(block.Transactions)))
 	var positions []uint8
+	dropped := 0
 	for _, tx := range block.Transactions {
 		if tx == nil || len(tx.Signatures) == 0 {
 			out = append(out, 0)
@@ -232,6 +235,17 @@ func encodeReplayHints(block *b.Block, hints *blockHints) ([]byte, error) {
 		hint, known := hints.bySig[tx.Signatures[0]]
 		if known {
 			positions, known = touchedPositions(positions[:0], tx, hint.touched)
+			if !known {
+				positions, known = recordedPositions(positions[:0], tx, hint)
+			}
+			if !known {
+				// Without its hint a later lookup of this transaction, or of
+				// one that depends on it, replays the whole fold.
+				dropped++
+				if dropped == 1 {
+					mlog.Log.FileOnlyf("replay hints: slot %d: no stored hint for %s: it changed %d accounts, not all among its %d keys (%v)", block.Slot, tx.Signatures[0], len(hint.touched), len(tx.Message.AccountKeys), missingKeys(tx, hint.touched))
+				}
+			}
 		}
 		if !known || hint.kcu < 0 {
 			out = append(out, 0)
@@ -457,4 +471,43 @@ func LoadReplayHints(block *b.Block, encoded []byte) error {
 	}
 	replayHints.put(block.Slot, &recordedHints{blockhash: blockhash, hints: hints})
 	return nil
+}
+
+// recordedPositions takes a hint's positions as recorded at execution, for a
+// transaction whose lookup-table addresses are not resolved in the block
+// (the node may execute a resolved copy). A position within the keys the
+// transaction does carry must name the same account; one past them is
+// accepted only for a transaction with unresolved lookups, within the
+// number of addresses those lookups name.
+func recordedPositions(positions []uint8, tx *solana.Transaction, hint txHint) ([]uint8, bool) {
+	if hint.positions == nil || len(hint.positions) != len(hint.touched) {
+		return positions, false
+	}
+	keys := tx.Message.AccountKeys
+	total := len(keys)
+	if tx.Message.NumLookups() > 0 && !tx.Message.IsResolved() {
+		total += tx.Message.NumLookups()
+	}
+	for i, position := range hint.positions {
+		switch {
+		case int(position) < len(keys):
+			if keys[position] != hint.touched[i] {
+				return positions, false
+			}
+		case int(position) >= total:
+			return positions, false
+		}
+	}
+	return append(positions, hint.positions...), true
+}
+
+// missingKeys lists the touched accounts that are not among tx's keys.
+func missingKeys(tx *solana.Transaction, touched []solana.PublicKey) []solana.PublicKey {
+	var missing []solana.PublicKey
+	for _, key := range touched {
+		if !slices.Contains(tx.Message.AccountKeys, key) {
+			missing = append(missing, key)
+		}
+	}
+	return missing
 }

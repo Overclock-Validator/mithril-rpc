@@ -447,7 +447,7 @@ func (r *CheckpointReplay) next(block *b.Block, capture *blockMetadataCapture, e
 	}
 	if use != nil {
 		if use.violated.Load() {
-			return nil, fmt.Errorf("slot %d: %w", block.Slot, ErrReplayHintsDisagree)
+			return nil, use.disagreement(block.Slot)
 		}
 		r.HintedBlocks++
 		r.SkippedFailures += use.skipped.Load()
