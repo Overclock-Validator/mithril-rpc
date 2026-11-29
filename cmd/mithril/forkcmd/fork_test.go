@@ -301,3 +301,36 @@ func TestFeatureActive(t *testing.T) {
 		require.Equal(t, tc.want, got)
 	}
 }
+
+// A read of more data than the node returns at once is answered in parts.
+func TestDatasourceSplitsLargeReads(t *testing.T) {
+	var calls int
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var c rpcCall
+		json.NewDecoder(r.Body).Decode(&c)
+		var p []json.RawMessage
+		json.Unmarshal(c.Params, &p)
+		var keys []string
+		json.Unmarshal(p[0], &keys)
+		if len(keys) > 1 || len(p) != 2 {
+			answer(w, nil, fmt.Errorf("getMultipleAccounts exceeds 16 MiB account data budget"))
+			return
+		}
+		var v any
+		if keys[0] != "none" {
+			v = "account " + keys[0]
+		}
+		answer(w, map[string]any{"context": map[string]any{"slot": 7}, "value": []any{v}}, nil)
+	}))
+	defer node.Close()
+	front := httptest.NewServer(datasource(node.URL, 256))
+	defer front.Close()
+	resp, err := http.Post(front.URL, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":"x","method":"getMultipleAccounts","params":[["a","none","b","a"],{"encoding":"base64"}]}`))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"jsonrpc":"2.0","id":"x","result":{"context":{"slot":7},"value":["account a",null,"account b","account a"]}}`, string(out))
+	require.Equal(t, 4, calls) // the refused read, then each account once
+}

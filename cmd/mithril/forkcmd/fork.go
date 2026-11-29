@@ -288,6 +288,82 @@ func featureArgs(ctx context.Context, node *client, slot uint64, known map[strin
 	return args, active, missing, nil
 }
 
+// dataBudgetError is the node's refusal of a getMultipleAccounts whose account
+// data is too much for one answer.
+const dataBudgetError = "account data budget"
+
+func forward(ctx context.Context, upstream *http.Client, target string, body []byte) (status int, answer []byte, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := upstream.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	answer, err = io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	return resp.StatusCode, answer, err
+}
+
+// splitAccounts answers a getMultipleAccounts call one account at a time. The
+// slot is fixed, so the parts are of one state.
+func splitAccounts(ctx context.Context, upstream *http.Client, target string, body []byte) ([]byte, error) {
+	var call struct {
+		ID     json.RawMessage   `json:"id"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(body, &call); err != nil || len(call.Params) == 0 {
+		return nil, errors.New("not a getMultipleAccounts call")
+	}
+	var keys []string
+	if err := json.Unmarshal(call.Params[0], &keys); err != nil {
+		return nil, err
+	}
+	var result struct {
+		Context json.RawMessage   `json:"context"`
+		Value   []json.RawMessage `json:"value"`
+	}
+	found := map[string]json.RawMessage{}
+	for _, key := range keys {
+		value, ok := found[key]
+		if !ok {
+			params := append([]any{[]string{key}}, anySlice(call.Params[1:])...)
+			one, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": call.Method, "params": params})
+			if err != nil {
+				return nil, err
+			}
+			_, answer, err := forward(ctx, upstream, target, one)
+			if err != nil {
+				return nil, err
+			}
+			var part struct {
+				Result *struct {
+					Context json.RawMessage   `json:"context"`
+					Value   []json.RawMessage `json:"value"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(answer, &part); err != nil || part.Result == nil || len(part.Result.Value) != 1 {
+				return nil, fmt.Errorf("account %s could not be read", key)
+			}
+			value, result.Context = part.Result.Value[0], part.Result.Context
+			found[key] = value
+		}
+		result.Value = append(result.Value, value)
+	}
+	return json.Marshal(map[string]any{"jsonrpc": "2.0", "id": call.ID, "result": result})
+}
+
+func anySlice(raw []json.RawMessage) []any {
+	out := make([]any, len(raw))
+	for i, r := range raw {
+		out[i] = r
+	}
+	return out
+}
+
 // datasource serves Surfpool's reads: the node's pinned endpoint, with the
 // epoch info Surfpool starts from moved back.
 func datasource(target string, lead uint64) http.Handler {
@@ -302,21 +378,9 @@ func datasource(target string, lead uint64) http.Handler {
 			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(body))
-		if err != nil {
-			http.Error(w, "bad upstream", http.StatusBadGateway)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := upstream.Do(req)
+		status, answer, err := forward(r.Context(), upstream, target, body)
 		if err != nil {
 			http.Error(w, "node unreachable", http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		answer, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-		if err != nil {
-			http.Error(w, "node answer incomplete", http.StatusBadGateway)
 			return
 		}
 		var call struct {
@@ -334,8 +398,13 @@ func datasource(target string, lead uint64) http.Handler {
 				}
 			}
 		}
+		if call.Method == "getMultipleAccounts" && bytes.Contains(answer, []byte(dataBudgetError)) {
+			if whole, err := splitAccounts(r.Context(), upstream, target, body); err == nil {
+				status, answer = http.StatusOK, whole
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
+		w.WriteHeader(status)
 		_, _ = w.Write(answer)
 	})
 }
