@@ -508,13 +508,14 @@ func (s *Store) AppendKeys(from, to uint64, keys []KeyHistory, bank *BankData) e
 		if b.Slot.Slot >= from || b.Chunk.Slot != b.Slot.Slot {
 			return fmt.Errorf("history: base bank record for slot %d does not precede %d..%d", b.Slot.Slot, from, to)
 		}
+		if b.Slot.Slot > parent {
+			parent = b.Slot.Slot
+		}
 		if !newSegment {
 			// Only a segment's first chunk keeps one.
 			c := *bank
 			c.Base = nil
 			bank = &c
-		} else if b.Slot.Slot > parent {
-			parent = b.Slot.Slot
 		}
 	}
 	if bank != nil {
@@ -606,6 +607,7 @@ func (s *Store) AppendKeys(from, to uint64, keys []KeyHistory, bank *BankData) e
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lastBank = 0 // a chunk without records breaks the chain
 	if bank != nil && len(bank.Slots) > 0 {
 		s.lastBank = bank.Slots[len(bank.Slots)-1].Slot
 	}

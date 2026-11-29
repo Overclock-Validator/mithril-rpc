@@ -158,7 +158,8 @@ func (s *Store) SidecarAt(slot uint64, kind string) (data []byte, from, to uint6
 	return data, from, to, err
 }
 
-// ErrNoBank: no bank record for that slot (skipped, not folded, or outside history).
+// ErrNoBank: no bank record for that slot (skipped, not folded, outside
+// history, or folded without bank context). Skipped tells a skipped slot.
 var ErrNoBank = errors.New("history: no bank record for the slot")
 
 const (
@@ -395,6 +396,56 @@ func (s *Store) BankAt(slot uint64) (SlotBank, error) {
 	return d.Slots[k], nil
 }
 
+// Skipped reports whether the recorded chain has no block at slot: the blocks
+// recorded on either side of it follow one another by block height. It is
+// false when a block is recorded at slot, and when the records cannot tell, as
+// in a chunk kept without bank context, where BankAt returns ErrNoBank for
+// real blocks too.
+func (s *Store) Skipped(slot uint64) (bool, error) {
+	s.mu.RLock()
+	i, j := s.chunkFor(slot)
+	var paths []string
+	if i >= 0 {
+		paths = append(paths, s.segments[i].chunks[j].bankPath())
+		// The slot may follow its chunk's last block: the next chunk's first
+		// block then decides.
+		switch {
+		case j+1 < len(s.segments[i].chunks):
+			paths = append(paths, s.segments[i].chunks[j+1].bankPath())
+		case i+1 < len(s.segments) && len(s.segments[i+1].chunks) > 0:
+			paths = append(paths, s.segments[i+1].chunks[0].bankPath())
+		}
+	}
+	s.mu.RUnlock()
+	for _, path := range paths {
+		d, err := s.banks.get(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		k := sort.Search(len(d.Slots), func(k int) bool { return d.Slots[k].Slot >= slot })
+		if k == len(d.Slots) {
+			continue
+		}
+		next := d.Slots[k]
+		if next.Slot == slot || next.Parent == 0 || next.Parent >= slot {
+			return false, nil
+		}
+		// Parent is only the last record before it, so heights must agree.
+		prev, err := s.BankAt(next.Parent)
+		if errors.Is(err, ErrNoBank) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return next.BlockHeight == prev.BlockHeight+1, nil
+	}
+	return false, nil
+}
+
 // ChunkBankAtOrBefore returns the newest chunk record whose slot is at or
 // before slot. The caller owns the returned copy.
 func (s *Store) ChunkBankAtOrBefore(slot uint64) (*ChunkBank, error) {
@@ -450,17 +501,20 @@ func readBase(c *chunkMeta) *SlotBank {
 	return &r
 }
 
-// lastBankSlot returns the slot of the newest bank record, or 0. Caller holds s.mu.
+// lastBankSlot returns the slot of the newest chunk's last bank record, or 0
+// when that chunk has none: an older chunk's last block is not the parent of
+// the next fold's first. Caller holds s.mu.
 func (s *Store) lastBankSlot() uint64 {
-	for i := len(s.segments) - 1; i >= 0; i-- {
-		seg := s.segments[i]
-		for j := len(seg.chunks) - 1; j >= 0; j-- {
-			d, err := readBankFile(seg.chunks[j].bankPath())
-			if err != nil || len(d.Slots) == 0 {
-				continue
-			}
-			return d.Slots[len(d.Slots)-1].Slot
-		}
+	if len(s.segments) == 0 {
+		return 0
 	}
-	return 0
+	seg := s.segments[len(s.segments)-1]
+	if len(seg.chunks) == 0 {
+		return 0
+	}
+	d, err := readBankFile(seg.chunks[len(seg.chunks)-1].bankPath())
+	if err != nil || len(d.Slots) == 0 {
+		return 0
+	}
+	return d.Slots[len(d.Slots)-1].Slot
 }
