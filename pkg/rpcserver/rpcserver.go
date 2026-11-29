@@ -606,6 +606,7 @@ func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "optional RPC profile requires HTTP without upgrades", http.StatusBadRequest)
 		return
 	}
+	limitBodyTime(w, r)
 	r, ok := pinRequest(w, r)
 	if !ok || quietNonRPCProbe(w, r) || writeQuietRPCProbeError(w, r) {
 		return

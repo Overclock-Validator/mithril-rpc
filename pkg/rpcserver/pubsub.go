@@ -76,6 +76,8 @@ type PubSub struct {
 	events   chan viewEvent
 	upgrader websocket.Upgrader
 
+	pingInterval, readTimeout time.Duration
+
 	mu     sync.Mutex
 	nextID uint64
 	subs   map[uint64]*subscription
@@ -88,8 +90,12 @@ func NewPubSub(rpcServer *RpcServer) *PubSub {
 		server:   rpcServer,
 		events:   make(chan viewEvent, pubsubEventBuffer),
 		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		subs:     map[uint64]*subscription{},
-		perCli:   map[*pubsubClient]int{},
+
+		pingInterval: pubsubPingInterval,
+		readTimeout:  pubsubReadTimeout,
+
+		subs:   map[uint64]*subscription{},
+		perCli: map[*pubsubClient]int{},
 	}
 	rpcServer.bankViews.SetListener(func(level bankview.Level, v *bankview.View) {
 		select {
@@ -103,7 +109,7 @@ func NewPubSub(rpcServer *RpcServer) *PubSub {
 // Serve accepts WebSocket connections on listener until ctx ends.
 func (ps *PubSub) Serve(ctx context.Context, listener net.Listener) error {
 	go ps.dispatch(ctx)
-	srv := &http.Server{Handler: ps, ReadHeaderTimeout: 10 * time.Second}
+	srv := newRPCHTTPServer(ps)
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
@@ -122,10 +128,17 @@ func (ps *PubSub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ps *PubSub) writeLoop(c *pubsubClient) {
+	ping := time.NewTicker(ps.pingInterval)
+	defer ping.Stop()
 	for {
 		select {
 		case <-c.done:
 			return
+		case <-ping.C:
+			if err := c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(pubsubWriteDeadline)); err != nil {
+				c.close()
+				return
+			}
 		case msg := <-c.out:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(pubsubWriteDeadline))
 			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
@@ -155,11 +168,15 @@ func (ps *PubSub) readLoop(c *pubsubClient) {
 		ps.mu.Unlock()
 	}()
 	c.conn.SetReadLimit(64 << 10)
+	alive := func(string) error { return c.conn.SetReadDeadline(time.Now().Add(ps.readTimeout)) }
+	c.conn.SetPongHandler(alive)
+	_ = alive("")
 	for {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
 			return
 		}
+		_ = alive("")
 		var req pubsubRequest
 		if err := json.Unmarshal(data, &req); err != nil {
 			c.send(rpcErrorFrame(nil, -32700, "Parse error"))

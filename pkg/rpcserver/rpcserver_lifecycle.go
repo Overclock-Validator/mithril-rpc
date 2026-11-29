@@ -61,7 +61,7 @@ func (rpcServer *RpcServer) Start() error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	lifecycle := &rpcServerLifecycle{
-		server:        &http.Server{Handler: rpcServer},
+		server:        newRPCHTTPServer(rpcServer),
 		serveDone:     make(chan struct{}),
 		cancelRefresh: cancel,
 		httpOnly:      rpcServer.requiresHTTPOnly(),
