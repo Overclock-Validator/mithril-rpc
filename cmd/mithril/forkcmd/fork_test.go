@@ -437,3 +437,18 @@ func TestDatasourceSplitsLargeReads(t *testing.T) {
 	refusal = errors.New("invalid account key")
 	require.Contains(t, post(`"bad","a"`), "invalid account key")
 }
+
+func TestOldestBlockhash(t *testing.T) {
+	data := binary.LittleEndian.AppendUint64(nil, 2)
+	for _, b := range []byte{7, 8} {
+		hash := solana.Hash{b}
+		data = binary.LittleEndian.AppendUint64(append(data, hash[:]...), 5000)
+	}
+	got, ok := oldestBlockhash(data)
+	require.True(t, ok)
+	require.Equal(t, solana.Hash{8}, got)
+	for _, bad := range [][]byte{nil, data[:8], binary.LittleEndian.AppendUint64(nil, 0), data[:len(data)-1]} {
+		_, ok = oldestBlockhash(bad)
+		require.False(t, ok)
+	}
+}

@@ -523,7 +523,8 @@ func run(ctx context.Context, opts options) error {
 	recorded := !opts.ownHashes && takesBankSysvars(ctx, opts.surfpool)
 	move := func(info epochInfo) epochInfo { return startInfo(info, startLead) }
 	if recorded {
-		file, want, err := bankSysvars(ctx, node, opts.slot, open, unix, data)
+		previous := &client{url: base.JoinPath("at", strconv.FormatUint(opts.slot-1, 10)).String(), http: node.http}
+		file, want, err := bankSysvars(ctx, node, previous, opts.slot, open, unix, data)
 		if err != nil {
 			return err
 		}
@@ -612,7 +613,7 @@ func takesBankSysvars(ctx context.Context, program string) bool {
 // bank of slot: what its transactions read. A block starts with its parent's
 // clock at its own slot, its parent's hash in SlotHashes, and its parent's
 // recent blockhashes. The second result is the data of recordedSysvars.
-func bankSysvars(ctx context.Context, node *client, slot, open uint64, unix int64, clock []byte) ([]byte, []string, error) {
+func bankSysvars(ctx context.Context, node, previous *client, slot, open uint64, unix int64, clock []byte) ([]byte, []string, error) {
 	var encoded string
 	if err := node.call(ctx, "getBankHash", []any{slot}, &encoded); err != nil {
 		return nil, nil, err
@@ -637,6 +638,11 @@ func bankSysvars(ctx context.Context, node *client, slot, open uint64, unix int6
 		return nil, nil, fmt.Errorf("the SlotHashes sysvar: %w", err)
 	}
 	slotHashes.Update(open, slot, bankHash)
+	listed, err := accts[1].bytes()
+	if err != nil {
+		return nil, nil, err
+	}
+	older := olderBlockhash(ctx, previous, listed)
 	clock = slices.Clone(clock)
 	binary.LittleEndian.PutUint64(clock, open)
 	binary.LittleEndian.PutUint64(clock[32:], uint64(unix))
@@ -645,8 +651,44 @@ func bankSysvars(ctx context.Context, node *client, slot, open uint64, unix int6
 		base64.StdEncoding.EncodeToString(slotHashes.MustMarshal()),
 		accts[1].Data[0],
 	}
-	file, err := json.Marshal(map[string]string{"clock": want[0], "slotHashes": want[1], "recentBlockhashes": want[2]})
+	parts := map[string]string{"clock": want[0], "slotHashes": want[1], "recentBlockhashes": want[2]}
+	if older != "" {
+		parts["olderBlockhash"] = older
+	}
+	file, err := json.Marshal(parts)
 	return file, want, err
+}
+
+// oldestBlockhash is the last entry of RecentBlockhashes sysvar data.
+func oldestBlockhash(data []byte) (solana.Hash, bool) {
+	const entry = 40 // the hash and its fee
+	if len(data) < 8 {
+		return solana.Hash{}, false
+	}
+	n := binary.LittleEndian.Uint64(data)
+	if n == 0 || n > uint64(len(data)-8)/entry {
+		return solana.Hash{}, false
+	}
+	return solana.HashFromBytes(data[8+(n-1)*entry:][:32]), true
+}
+
+// olderBlockhash is the blockhash one older than the bank of slot lists, which
+// a transaction of the next block may still name: the oldest in its parent's
+// list. It is optional, and empty when history does not reach back for it.
+func olderBlockhash(ctx context.Context, previous *client, listed []byte) string {
+	accts, err := previous.accounts(ctx, []string{blockhashSysvar})
+	if err != nil || accts[0] == nil {
+		return ""
+	}
+	data, err := accts[0].bytes()
+	if err != nil {
+		return ""
+	}
+	older, ok := oldestBlockhash(data)
+	if oldest, have := oldestBlockhash(listed); !ok || !have || oldest == older {
+		return ""
+	}
+	return older.String()
 }
 
 // prepare turns a started Surfpool into the fork: its clock stopped, the
