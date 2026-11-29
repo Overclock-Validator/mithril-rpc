@@ -234,18 +234,50 @@ func (q *CheckpointQuerier) historySource(slot uint64) (*historyAccounts, error)
 		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
 	}
 	// The durable store first, then history: see historyAccounts.
-	boundaries, err := q.DB.CheckpointBoundaries()
+	view, err := q.newestView()
 	if err != nil {
 		return nil, err
 	}
-	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
+	if view == nil || view.ThroughSlot() < slot {
 		return nil, fmt.Errorf("%w: slot %d is not folded yet", errHistoryCannotAnswer, slot)
+	}
+	return &historyAccounts{store: store, view: view}, nil
+}
+
+// newestView returns a view of the durable store at its newest fold boundary,
+// nil when nothing is folded. Opening one reads the boundary's manifest and
+// takes two index snapshots, and every query answered from account history
+// needs one, so the view is kept until the store's committed state changes
+// (a fold, a rewind): thousands of cheap queries a second, each opening its
+// own, took time from the node's replay. A view is safe to share.
+func (q *CheckpointQuerier) newestView() (*accountsdb.CheckpointView, error) {
+	version, stable := q.DB.CommittedAccountVersion()
+	if stable {
+		q.newestMu.Lock()
+		kept, at := q.newest, q.newestVersion
+		q.newestMu.Unlock()
+		// The fold watermark is checked as well: a view behind it would
+		// refuse the newest folded slots.
+		if kept != nil && at == version && kept.ThroughSlot() >= q.DB.DurableThrough() {
+			return kept, nil
+		}
+	}
+	boundaries, err := q.DB.CheckpointBoundaries()
+	if err != nil || len(boundaries) == 0 {
+		return nil, err
 	}
 	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
 	if err != nil {
 		return nil, err
 	}
-	return &historyAccounts{store: store, view: view}, nil
+	// Kept only if the state did not change while it was opened; otherwise
+	// the next query opens its own.
+	if after, still := q.DB.CommittedAccountVersion(); stable && still && after == version {
+		q.newestMu.Lock()
+		q.newest, q.newestVersion = view, version
+		q.newestMu.Unlock()
+	}
+	return view, nil
 }
 
 // bankFromHistory rebuilds the bank the folded block of record at left: a

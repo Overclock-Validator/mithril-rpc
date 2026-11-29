@@ -173,16 +173,12 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64, 
 		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
 	}
 	// The durable store first, then history: see historyAccounts.
-	boundaries, err := q.DB.CheckpointBoundaries()
+	view, err := q.newestView()
 	if err != nil {
 		return nil, err
 	}
-	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
+	if view == nil || view.ThroughSlot() < slot {
 		return nil, ErrSlotNotCheckpointed
-	}
-	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
-	if err != nil {
-		return nil, err
 	}
 	target, err := store.BankAt(slot)
 	if errors.Is(err, history.ErrNoBank) {
