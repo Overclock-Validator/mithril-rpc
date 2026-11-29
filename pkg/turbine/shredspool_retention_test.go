@@ -71,3 +71,33 @@ func TestArchiveFromEnvPrefersEnvironment(t *testing.T) {
 	require.Equal(t, all, dir)
 	require.Zero(t, other.archiveKeep)
 }
+
+// At tip the receiver keeps the spool to the slots just behind replay, so it
+// never fills and stops taking new slots, and what it drops reaches the
+// archive.
+func TestAdvanceSpoolBehindReplay(t *testing.T) {
+	kept := t.TempDir()
+	spool, err := OpenShredSpool(t.TempDir(), 1<<20)
+	require.NoError(t, err)
+	defer spool.Close()
+	require.NoError(t, spool.SetArchiveRetention(kept, 8192))
+	receiver := &UDPReceiver{spool: spool}
+	const first = uint64(10_000)
+	for slot := first; slot < first+600; slot++ {
+		spool.Append(slot, []byte{1})
+	}
+	receiver.AdvanceSpoolBehindReplay(first + 599)
+	floor := first + 599 - SpoolTipKeepSlots
+	require.False(t, spool.HasSlot(floor-1))
+	require.True(t, spool.HasSlot(floor))
+	_, err = os.Stat(filepath.Join(kept, SpoolFileName(floor-1)))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(kept, SpoolFileName(floor)))
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	var none *UDPReceiver
+	none.AdvanceSpoolBehindReplay(first) // no receiver, no spool, early slots: no-ops
+	(&UDPReceiver{}).AdvanceSpoolBehindReplay(first)
+	receiver.AdvanceSpoolBehindReplay(100)
+	require.True(t, spool.HasSlot(floor))
+}
