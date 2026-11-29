@@ -63,21 +63,36 @@ func EncodeCompactSlot(slot uint64, packets [][]byte) ([]byte, error) {
 		plain = binary.LittleEndian.AppendUint32(plain, uint32(len(shred)))
 		plain = append(plain, shred...)
 	}
-	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return nil, err
+	return compressCompact(plain)
+}
+
+func compressCompact(plain []byte) ([]byte, error) {
+	encoder, _ := compactEncoders.Get().(*zstd.Encoder)
+	if encoder == nil {
+		var err error
+		if encoder, err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1)); err != nil {
+			return nil, err
+		}
 	}
-	defer encoder.Close()
+	defer compactEncoders.Put(encoder)
 	return encoder.EncodeAll(plain, nil), nil
 }
 
+// Building a zstd encoder or decoder costs more than coding one slot with
+// it, so they are kept between slots. EncodeAll and DecodeAll hold no state
+// from one call to the next.
+var compactEncoders, compactDecoders sync.Pool
+
 // DecodeCompactSlot returns the data shred packets of a compact file.
 func DecodeCompactSlot(encoded []byte) ([][]byte, error) {
-	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxCompactSlotBytes))
-	if err != nil {
-		return nil, err
+	decoder, _ := compactDecoders.Get().(*zstd.Decoder)
+	if decoder == nil {
+		var err error
+		if decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxCompactSlotBytes)); err != nil {
+			return nil, err
+		}
 	}
-	defer decoder.Close()
+	defer compactDecoders.Put(decoder)
 	plain, err := decoder.DecodeAll(encoded, nil)
 	if err != nil {
 		return nil, fmt.Errorf("compact block: %w", err)

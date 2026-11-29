@@ -1,8 +1,11 @@
 package turbine
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,4 +137,33 @@ func TestSpoolArchiveCompactsOlderSlots(t *testing.T) {
 	none.Close()
 	_, err = StartBlockCompactor(raw, compact, 0)
 	require.Error(t, err)
+}
+
+// Encoders and decoders are reused between slots, also by several callers at
+// once. Run with -race.
+func TestCompactCodecReuseIsConcurrentSafe(t *testing.T) {
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for round := 0; round < 50; round++ {
+				plain := append([]byte(nil), compactFileMagic[:]...)
+				want := bytes.Repeat([]byte{byte(worker), byte(round)}, 300+round)
+				plain = binary.LittleEndian.AppendUint32(plain, uint32(len(want)))
+				plain = append(plain, want...)
+				encoded, err := compressCompact(plain)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				packets, err := DecodeCompactSlot(encoded)
+				if err != nil || len(packets) != 1 || !bytes.Equal(packets[0], want) {
+					t.Errorf("worker %d round %d: %v", worker, round, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

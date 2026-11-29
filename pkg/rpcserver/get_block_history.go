@@ -246,17 +246,31 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 	default:
 		return GetBlockResp{}, &InvalidParamsError{Message: "replayed blocks support full, signatures and none transactionDetails"}
 	}
-	if err := acquireHistoryResponse(ctx); err != nil {
+	// A header alone is a few hundred bytes read from account history: it
+	// takes no response permit, which bounds the large answers.
+	headerOnly := config.details == "none" && !config.rewards
+	var block *replay.BlockReplay
+	var err error
+	if headerOnly {
+		// A finalized block not folded yet is still held by the bank views.
+		if block, err = rpcServer.unfoldedBlockHeader(ctx, slot); err != nil {
+			return GetBlockResp{}, err
+		}
+	} else if err := acquireHistoryResponse(ctx); err != nil {
 		return GetBlockResp{}, err
 	}
-	// Rewards and results come only from executing the block.
-	read := rpcServer.transactionReplayer.BlockHeader
-	if config.details == "full" || config.rewards {
-		read = rpcServer.transactionReplayer.ReplayBlock
-	}
-	block, err := read(ctx, slot)
-	if err != nil {
-		return GetBlockResp{}, replayedBlockRPCError(ctx, slot, err)
+	if block == nil {
+		// Rewards and results come only from executing the block.
+		read := rpcServer.transactionReplayer.BlockHeader
+		switch {
+		case config.details == "full" || config.rewards:
+			read = rpcServer.transactionReplayer.ReplayBlock
+		case headerOnly:
+			read = rpcServer.transactionReplayer.BlockHeaderOnly
+		}
+		if block, err = read(ctx, slot); err != nil {
+			return GetBlockResp{}, replayedBlockRPCError(ctx, slot, err)
+		}
 	}
 	response := GetBlockResp{
 		BlockHeight:       block.BlockHeight,

@@ -145,27 +145,39 @@ func nextBlockBank(ctx context.Context, source *historyAccounts, at history.Slot
 		}
 		break
 	}
-	if schedule.GetEpoch(childSlot) != schedule.GetEpoch(at.Slot) {
-		return nil, false
+	next := NextBlockBank(bank, childSlot, schedule, updates...)
+	return next, next != nil && recorded
+}
+
+// NextBlockBank returns bank as a transaction of the block at childSlot sees
+// it: that slot with bank's timestamps (see nextBlockClock), and updates,
+// that block's slot hashes when known, in place of bank's. It returns nil
+// across an epoch boundary, where more than the clock changes, and when the
+// bank cannot be advanced.
+func NextBlockBank(bank *ChainTipSnapshot, childSlot uint64, schedule *sealevel.SysvarEpochSchedule, updates ...*accounts.Account) *ChainTipSnapshot {
+	if bank == nil || bank.BankSysvars == nil || schedule == nil || childSlot <= bank.Slot {
+		return nil
+	}
+	if schedule.GetEpoch(childSlot) != schedule.GetEpoch(bank.Slot) {
+		return nil
 	}
 	clock, ok := bank.BankSysvars.Clock()
 	clockAccount, have := bank.BankSysvars.CloneAccount(sealevel.SysvarClockAddr)
 	if !ok || !have {
-		return nil, false
+		return nil
 	}
 	clock = nextBlockClock(clock, childSlot, schedule)
 	clockAccount.Data = clock.MustMarshal()
-	updates = append(updates, clockAccount)
-	sysvars, err := bank.BankSysvars.DeriveOwned(childSlot, updates...)
+	sysvars, err := bank.BankSysvars.DeriveOwned(childSlot, append(append([]*accounts.Account(nil), updates...), clockAccount)...)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	if clock, ok := sysvars.Clock(); !ok || clock.Slot != childSlot {
-		return nil, false
+		return nil
 	}
 	next := *bank
 	next.Slot, next.BankSysvars = childSlot, sysvars
-	return &next, recorded
+	return &next
 }
 
 // historyBankError names a slot history cannot serve as not available.

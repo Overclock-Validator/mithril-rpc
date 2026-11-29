@@ -675,6 +675,14 @@ name = "mithril"
     # max_request_mb = 0
     # max_batch_calls = 0
 
+    # Threads one whole-block query may use (getBlock with transactions or
+    # rewards, which executes the block again). The default (0) is 1, so
+    # queries never take more than one core from the node's own replay. More
+    # threads answer faster (about 2.4 times with 4 to 8 on a 16-core host,
+    # measured at tip) at the cost of those cores while the query runs.
+    # Other queries always use one thread.
+    # block_replay_workers = 0
+
 # ============================================================================
 # [tuning] - Performance Tuning & Profiling
 # ============================================================================

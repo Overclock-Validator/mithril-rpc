@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/blockhistory"
 	"github.com/Overclock-Validator/mithril/pkg/mlog"
@@ -72,6 +73,9 @@ type TransactionReplayer interface {
 	// describes it without executing it where it can.
 	ReplayBlock(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
 	BlockHeader(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
+	// BlockHeaderOnly is BlockHeader without the signatures, which are all
+	// that needs the block's shreds.
+	BlockHeaderOnly(ctx context.Context, slot uint64) (*replay.BlockReplay, error)
 	// BankAt rebuilds the bank after the folded block at a slot, for
 	// simulating on past state.
 	BankAt(ctx context.Context, slot uint64) (*replay.HistoryBank, error)
@@ -88,9 +92,22 @@ type TransactionReplayer interface {
 func (server *RpcServer) InitTransactionReplayer(replayer TransactionReplayer) {
 	server.transactionReplayer = replayer
 	if replayer != nil && server.transactionHistoryResponses == nil {
-		server.transactionHistoryResponses = make(chan struct{}, 2)
+		server.transactionHistoryResponses = make(chan struct{}, replayedResponsePermits)
+		server.historyResponseWait = replayedResponseWait
 	}
 }
+
+// Answers made by replay hold a response permit from before the replay until
+// the answer is written. Replays run one at a time, so a permit is mostly
+// spent waiting for that turn: with two permits and no queue, a third caller
+// was refused while the first block was still being replayed. The permits
+// bound the answers held in memory at once (a whole block is a few MiB of
+// JSON), not the work, so there are more of them, and a call that finds them
+// all taken waits briefly before it is refused.
+const (
+	replayedResponsePermits = 16
+	replayedResponseWait    = 250 * time.Millisecond
+)
 
 func (server *RpcServer) replayedTransaction(ctx context.Context, signature solana.Signature, config blockHistoryConfig) (*GetTransactionResp, error) {
 	result, err := server.transactionReplayer.FindTransaction(ctx, signature)
