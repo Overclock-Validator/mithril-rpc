@@ -185,7 +185,7 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: bank record of slot %d: %v", errHistoryCannotAnswer, target.Parent, err)
 	}
-	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}

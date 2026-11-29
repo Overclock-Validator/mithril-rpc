@@ -329,7 +329,7 @@ func (q *CheckpointQuerier) startFromHistory(ctx context.Context, slot uint64, w
 	}
 
 	lap(&parts.Records, &mark)
-	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir)
+	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
 	if err != nil {
 		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
 	}

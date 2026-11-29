@@ -44,7 +44,7 @@ func (q *CheckpointQuerier) locate(ctx context.Context, signature solana.Signatu
 			return nil, 0, err
 		}
 		at := candidates[i]
-		packets, err := ReadSpooledSlot(at.Slot, q.ShredDir, q.BlockDir)
+		packets, err := ReadSpooledSlot(at.Slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
 		if err != nil {
 			unread = fmt.Errorf("read spooled slot %d: %w", at.Slot, err)
 			continue

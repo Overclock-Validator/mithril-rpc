@@ -280,6 +280,12 @@ func alpenglowAddrForGossip(bindAddr string) string {
 	return bindAddr
 }
 
+// defaultBlockRetentionSlots is how many slots of raw shreds a node keeps
+// behind replay unless storage.block_retention_slots says otherwise: 64
+// folds of 128 slots, the span of the rewind horizon and of one account
+// history segment, about 55 minutes and 10 GiB on mainnet.
+const defaultBlockRetentionSlots = 8192
+
 // catchupShredSpoolDir places the disposable verified-shred spool on the
 // shredstore disk, away from AccountsDB I/O.
 func catchupShredSpoolDir() string {
@@ -879,9 +885,18 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	if blockstorePath == "" {
 		blockstorePath = getString("ledger-path", "ledger.path")
 	}
+	// Offline replay is read first: it changes what the network settings mean.
+	offlineReplay = getBool("offline", "network.offline")
+
 	// Kept blocks: the shred files of the last N slots replay has passed,
 	// for RPC queries about past slots.
-	if keep := config.GetInt("storage.block_retention_slots"); keep < 0 {
+	keep := config.GetInt("storage.block_retention_slots")
+	if !config.IsSet("storage.block_retention_slots") && !offlineReplay && blockstorePath != "" {
+		// On unless set otherwise. Not for an offline replay, whose spool is
+		// the corpus it replays.
+		keep = defaultBlockRetentionSlots
+	}
+	if keep < 0 {
 		return fmt.Errorf("storage.block_retention_slots must be >= 0, got %d", keep)
 	} else if keep > 0 {
 		dir := config.GetString("storage.block_retention_dir")
@@ -892,10 +907,22 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 			dir = filepath.Join(blockstorePath, "blocks")
 		}
 		turbine.SetBlockRetention(dir, uint64(keep))
+		// Behind the raw window, a compact tier bounded by size.
+		if limit := config.GetInt("storage.block_archive_max_mb"); limit < 0 {
+			return fmt.Errorf("storage.block_archive_max_mb must be >= 0, got %d", limit)
+		} else if limit > 0 {
+			compact := config.GetString("storage.block_archive_dir")
+			if compact == "" {
+				if blockstorePath == "" {
+					return fmt.Errorf("storage.block_archive_max_mb needs storage.shredstore or storage.block_archive_dir")
+				}
+				compact = filepath.Join(blockstorePath, "blocks-compact")
+			}
+			turbine.SetBlockArchive(compact, int64(limit)<<20)
+		}
+	} else if config.GetInt("storage.block_archive_max_mb") != 0 {
+		return fmt.Errorf("storage.block_archive_max_mb needs storage.block_retention_slots: the compact tier takes the slots leaving the raw window")
 	}
-
-	// Offline replay is read first: it changes what the network settings mean.
-	offlineReplay = getBool("offline", "network.offline")
 
 	// [network] section (with fallback to legacy [rpc] keys)
 	rpcEndpoints = getStringSlice("rpc", "network.rpc")
@@ -2720,7 +2747,7 @@ postBootstrap:
 			// one thread. It covers folded blocks whose shreds are still in
 			// the spool or among the kept blocks
 			// (storage.block_retention_slots).
-			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), Workers: 1})
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1})
 		}
 		if historySession != nil {
 			historySession.SetWatch(rpcWatch)

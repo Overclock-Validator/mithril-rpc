@@ -648,7 +648,7 @@ func (q *benchBlockQueries) ask(ctx context.Context, querier *CheckpointQuerier,
 		if depth > 32 {
 			return
 		}
-		other := &CheckpointQuerier{DB: querier.DB, Persisted: querier.Persisted, ShredDir: querier.ShredDir, BlockDir: querier.BlockDir, Workers: querier.Workers, BlockWorkers: querier.BlockWorkers, NoHistory: true}
+		other := &CheckpointQuerier{DB: querier.DB, Persisted: querier.Persisted, ShredDir: querier.ShredDir, BlockDir: querier.BlockDir, ArchiveDir: querier.ArchiveDir, Workers: querier.Workers, BlockWorkers: querier.BlockWorkers, NoHistory: true}
 		whole, err := other.ReplayBlock(ctx, slot)
 		if err != nil {
 			q.failed++

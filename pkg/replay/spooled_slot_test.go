@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
 	"github.com/stretchr/testify/require"
@@ -36,7 +37,73 @@ func TestReadSpooledSlotFallsBackToKeptBlocks(t *testing.T) {
 	_, err = ReadSpooledSlot(9, spoolDir)
 	require.ErrorIs(t, err, os.ErrNotExist)
 
+	// The compact form is read when neither directory has the raw file.
+	archive := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(archive, turbine.CompactFileName(9)), []byte("junk"), 0o644))
+	_, err = ReadSpooledSlot(9, spoolDir, kept, archive)
+	require.ErrorContains(t, err, "compact block")
 	require.NoError(t, os.WriteFile(filepath.Join(spoolDir, turbine.SpoolFileName(8)), []byte("junk"), 0o644))
 	_, err = ReadSpooledSlot(8, spoolDir, kept)
 	require.ErrorContains(t, err, "not a shred spool file")
+}
+
+// MITHRIL_TEST_SHRED_DIR, when set, measures a directory of real spooled
+// slots: raw and compact size, and the time to turn each form into a block.
+func TestMeasureSpooledSlotFormats(t *testing.T) {
+	dir := os.Getenv("MITHRIL_TEST_SHRED_DIR")
+	if dir == "" {
+		t.Skip("set MITHRIL_TEST_SHRED_DIR to a directory of spooled slots")
+	}
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var slots, shreds, dataShreds, txs int
+	var rawBytes, compactBytes, dataBytes int64
+	var readRaw, decodeRaw, readCompact, decodeCompact, encode time.Duration
+	for i := len(entries) - 1; i >= 0 && slots < 400; i-- {
+		slot, ok := turbine.SpoolSlotFromName(entries[i].Name())
+		if !ok {
+			continue
+		}
+		path := filepath.Join(dir, entries[i].Name())
+		start := time.Now()
+		packets, err := turbine.ReadSpoolFile(path)
+		if err != nil {
+			continue
+		}
+		readRaw += time.Since(start)
+		start = time.Now()
+		block, err := turbine.BlockFromSpooledPackets(slot, packets)
+		if err != nil {
+			continue
+		}
+		decodeRaw += time.Since(start)
+		start = time.Now()
+		encoded, err := turbine.EncodeCompactSlot(slot, packets)
+		require.NoError(t, err)
+		encode += time.Since(start)
+		start = time.Now()
+		compact, err := turbine.DecodeCompactSlot(encoded)
+		require.NoError(t, err)
+		readCompact += time.Since(start)
+		start = time.Now()
+		again, err := turbine.BlockFromSpooledPackets(slot, compact)
+		require.NoError(t, err)
+		decodeCompact += time.Since(start)
+		require.Equal(t, block.Blockhash, again.Blockhash)
+		info, _ := entries[i].Info()
+		slots++
+		shreds += len(packets)
+		dataShreds += len(compact)
+		txs += len(block.Transactions)
+		rawBytes += info.Size()
+		compactBytes += int64(len(encoded))
+		for _, packet := range compact {
+			dataBytes += int64(len(packet))
+		}
+	}
+	require.NotZero(t, slots)
+	per := func(d time.Duration) float64 { return float64(d.Microseconds()) / float64(slots) / 1000 }
+	t.Logf("slots %d | per slot: %d packets (%d data shreds), %d transactions", slots, shreds/slots, dataShreds/slots, txs/slots)
+	t.Logf("bytes per slot: raw %d | data shreds uncompressed %d | compact %d (%.1f%% of raw)", rawBytes/int64(slots), dataBytes/int64(slots), compactBytes/int64(slots), 100*float64(compactBytes)/float64(rawBytes))
+	t.Logf("ms per slot: raw read %.2f + assemble and decode %.2f | compact decompress %.2f + assemble and decode %.2f | compacting %.2f", per(readRaw), per(decodeRaw), per(readCompact), per(decodeCompact), per(encode))
 }

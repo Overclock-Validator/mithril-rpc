@@ -156,10 +156,22 @@ name = "mithril"
     # rpc.account_history) read them from here; without it they cover only
     # the slots still in the spool. Mainnet blocks are about 1.25 MiB of
     # shreds a slot, so 8192 slots (about 55 minutes) is about 10 GiB.
-    # 0 (default) keeps nothing. MITHRIL_SHRED_ARCHIVE_DIR, when set, wins
-    # and keeps everything.
+    # The default is 8192; 0 keeps nothing. An offline replay keeps nothing
+    # unless this is set. MITHRIL_SHRED_ARCHIVE_DIR, when set, wins and keeps
+    # everything.
     # block_retention_slots = 8192
     # block_retention_dir = "<shredstore>/blocks"
+
+    # Older blocks, compact: a slot leaving the raw window above is kept as
+    # its data shreds only, compressed (a fraction of the raw size), instead
+    # of being deleted, until the directory holds block_archive_max_mb; the
+    # oldest slots then go first. Size it to the disk you want to spend: the
+    # past-slot queries reach as far back as it holds. A compact block can be
+    # executed again but cannot answer a repair request for a coding shred.
+    # Slots that never assembled (abandoned forks) are not kept. Needs
+    # block_retention_slots. 0 (default) keeps nothing past the raw window.
+    # block_archive_max_mb = 40000
+    # block_archive_dir = "<shredstore>/blocks-compact"
 
     # Background compaction: reclaims dead bytes from out-of-horizon segments
     # and bootstrap appendvecs (folds never overwrite, so superseded account

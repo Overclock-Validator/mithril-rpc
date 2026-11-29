@@ -58,6 +58,9 @@ type ShredSpool struct {
 	// (SetArchiveRetention). archived holds the archived slots, ascending.
 	archiveKeep uint64
 	archived    []uint64
+	// compactor, when set, takes the slots leaving the bounded archive
+	// instead of their being deleted (SetArchiveCompactor).
+	compactor *BlockCompactor
 }
 
 // SpoolSlotMeta records a slot proven FULLY assembled: every data shred
@@ -778,15 +781,59 @@ func (s *ShredSpool) pruneArchiveLocked(slot uint64) {
 	newest := s.archived[len(s.archived)-1]
 	drop := 0
 	for drop < len(s.archived) && newest-s.archived[drop] > s.archiveKeep {
-		_ = os.Remove(filepath.Join(s.archiveDir, SpoolFileName(s.archived[drop])))
+		if !s.compactor.Offer(s.archived[drop]) {
+			_ = os.Remove(filepath.Join(s.archiveDir, SpoolFileName(s.archived[drop])))
+		}
 		drop++
 	}
 	s.archived = s.archived[drop:]
 }
 
+// SetArchiveCompactor makes the slots leaving the bounded archive go to c
+// rather than be deleted.
+func (s *ShredSpool) SetArchiveCompactor(c *BlockCompactor) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.compactor = c
+}
+
 var blockRetention struct {
 	dir  string
 	keep uint64
+
+	compactDir string
+	compactMax int64
+	compactor  *BlockCompactor
+	compactErr error
+	once       sync.Once
+}
+
+// SetBlockArchive adds a compact tier behind the kept raw blocks of
+// SetBlockRetention: slots leaving the raw window are kept in dir as data
+// shreds only, compressed, up to maxBytes in all. Call it before block
+// streaming starts.
+func SetBlockArchive(dir string, maxBytes int64) {
+	blockRetention.compactDir, blockRetention.compactMax = dir, maxBytes
+}
+
+// BlockArchiveDir is the compact block directory of this process, or empty.
+// With ShredArchiveEnv set nothing is compacted.
+func BlockArchiveDir() string {
+	if os.Getenv(ShredArchiveEnv) != "" || blockRetention.dir == "" || blockRetention.keep == 0 || blockRetention.compactMax <= 0 {
+		return ""
+	}
+	return blockRetention.compactDir
+}
+
+// blockCompactor returns the process's one compactor, started on first use.
+func blockCompactor() (*BlockCompactor, error) {
+	if BlockArchiveDir() == "" {
+		return nil, nil
+	}
+	blockRetention.once.Do(func() {
+		blockRetention.compactor, blockRetention.compactErr = StartBlockCompactor(blockRetention.dir, blockRetention.compactDir, blockRetention.compactMax)
+	})
+	return blockRetention.compactor, blockRetention.compactErr
 }
 
 // SetBlockRetention makes every shred spool this process opens afterwards
@@ -822,6 +869,11 @@ func ArchiveFromEnv(s *ShredSpool) (string, error) {
 		return dir, s.SetArchive(dir)
 	}
 	if blockRetention.dir != "" && blockRetention.keep > 0 {
+		compactor, err := blockCompactor()
+		if err != nil {
+			return blockRetention.compactDir, err
+		}
+		s.SetArchiveCompactor(compactor)
 		return blockRetention.dir, s.SetArchiveRetention(blockRetention.dir, blockRetention.keep)
 	}
 	return "", nil
