@@ -82,9 +82,15 @@ type CheckpointQuerier struct {
 	// from a fold boundary (measurement).
 	NoHistory bool
 
+	// ConcurrentReplays is how many queries that execute (a transaction, a
+	// whole block) may run side by side. Zero or one means one at a time:
+	// queries then queue, and together use no more than Workers cores (a
+	// whole block BlockWorkers). Each further one can take that many more
+	// cores from the node's own replay while it runs.
+	ConcurrentReplays int
+
 	kept keptFolds
-	// turn admits one query at a time: queries queue instead of running
-	// side by side, so together they use no more than Workers cores.
+	// turn admits ConcurrentReplays queries at a time; the rest queue.
 	turnOnce sync.Once
 	turn     chan struct{}
 	// historyDeclined counts queries account history could not serve;
@@ -130,6 +136,21 @@ type cachedEpochStakes struct {
 	raw  []byte
 	snap epochstakes.Snapshot
 }
+
+// takeTurn waits for one of the querier's execution turns; endTurn gives it
+// back. The turns limit how much of the machine queries take, not what they
+// may touch: everything queries share is guarded by its own lock.
+func (q *CheckpointQuerier) takeTurn(ctx context.Context) error {
+	q.turnOnce.Do(func() { q.turn = make(chan struct{}, max(1, q.ConcurrentReplays)) })
+	select {
+	case q.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (q *CheckpointQuerier) endTurn() { <-q.turn }
 
 // HistorySetup is where the time before execution goes in a query answered
 // from account history.
@@ -225,13 +246,10 @@ func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, 
 		return nil, errors.New("checkpoint query needs a store, the node's persisted state, a shred directory and workers")
 	}
 	start := time.Now()
-	q.turnOnce.Do(func() { q.turn = make(chan struct{}, 1) })
-	select {
-	case q.turn <- struct{}{}:
-		defer func() { <-q.turn }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := q.takeTurn(ctx); err != nil {
+		return nil, err
 	}
+	defer q.endTurn()
 	queued := time.Since(start)
 	if store := q.DB.History(); store != nil && storedHints.store.Load() != store {
 		UseStoredReplayHints(store)
