@@ -115,8 +115,14 @@ func (rpcServer *RpcServer) GetBlockTime(ctx context.Context, p jsonrpc.RawParam
 		if rpcServer.transactionReplayer == nil {
 			return nil, &BlockNotAvailableError{Slot: slot}
 		}
+		// A finalized block not folded yet is still held by the bank views.
+		if block, err := rpcServer.unfoldedBlockHeader(ctx, slot); err != nil {
+			return nil, err
+		} else if block != nil {
+			return block.BlockTime, nil
+		}
 		// The folded block's clock, read from account history.
-		block, err := rpcServer.transactionReplayer.BlockHeader(ctx, slot)
+		block, err := rpcServer.transactionReplayer.BlockHeaderOnly(ctx, slot)
 		if err != nil {
 			return nil, replayedBlockRPCError(ctx, slot, err)
 		}

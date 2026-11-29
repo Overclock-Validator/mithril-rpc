@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,9 +156,13 @@ type snapshot struct {
 	foldBound [levelCount]uint64
 	gen       uint64
 	accounts  Accounts
+	// recent is the publisher's retained views when the snapshot was stored,
+	// ascending. Readers share the publisher's array: see Publisher.recent.
+	recent []*View
 }
 
 func (p *Publisher) storeLocked(next *snapshot) {
+	next.recent = p.recent
 	for level, v := range next.views {
 		next.foldBound[level] = 0
 		if v == nil {
@@ -177,9 +182,13 @@ func (p *Publisher) storeLocked(next *snapshot) {
 // Publisher holds the current views. Replay is the only writer; readers never
 // block it.
 type Publisher struct {
-	mu       sync.Mutex // serializes writers
-	cur      atomic.Pointer[snapshot]
-	recent   []*View // published processed views at or above the durable view, ascending
+	mu  sync.Mutex // serializes writers
+	cur atomic.Pointer[snapshot]
+	// recent holds the published processed views at or above the durable
+	// view, ascending. Snapshots share its array with readers, so an element
+	// a snapshot can see is never written again: the writer only appends past
+	// the length every earlier snapshot holds, or installs a new array.
+	recent   []*View
 	listener func(Level, *View)
 	// rootOnly marks views that PublishFallback installed before replay
 	// published any bank of its own.
@@ -377,7 +386,11 @@ func (p *Publisher) Abandon(fromSlot uint64) {
 	for keep > 0 && p.recent[keep-1].Slot >= fromSlot {
 		keep--
 	}
-	p.recent = p.recent[:keep]
+	if keep < len(p.recent) {
+		// A new array: the next append must not overwrite a view an earlier
+		// snapshot still reads.
+		p.recent = append([]*View(nil), p.recent[:keep]...)
+	}
 	next := *cur
 	for level, v := range next.views {
 		if v != nil && v.Slot >= fromSlot {
@@ -403,11 +416,32 @@ type Read struct {
 	gen      uint64
 	epoch    uint64
 	durable  uint64 // the slot the durable store reaches for this read
+	recent   []*View
 }
 
 // DurableSlot returns the slot the durable store reaches for this read. Slots
 // after it are still held in the working set.
 func (r *Read) DurableSlot() uint64 { return r.durable }
+
+// ViewAtSlot returns the bank of an earlier slot on this read's chain, for a
+// slot the working set still holds (after DurableSlot, at or before the
+// view's own slot), and the bank of the block after it when that is also at
+// or before the view's slot. ok is false for a slot without a retained bank:
+// a skipped slot, one already folded, or one after the view. Its accounts are
+// read with AccountsAtSlot.
+func (r *Read) ViewAtSlot(slot uint64) (view, next *View, ok bool) {
+	if r.View == nil || slot > r.View.Slot {
+		return nil, nil, false
+	}
+	i := sort.Search(len(r.recent), func(i int) bool { return r.recent[i].Slot >= slot })
+	if i == len(r.recent) || r.recent[i].Slot != slot {
+		return nil, nil, false
+	}
+	if i+1 < len(r.recent) && r.recent[i+1].Slot <= r.View.Slot {
+		next = r.recent[i+1]
+	}
+	return r.recent[i], next, true
+}
 
 // Account returns the account as of the view's slot, or nil if it does not
 // exist there. Zero-lamport accounts are reported as missing.
@@ -534,7 +568,7 @@ func (p *Publisher) begin(level Level) (r *Read, ok bool, err error) {
 	if p.cur.Load() != snap {
 		return nil, false, nil
 	}
-	return &Read{View: view, Level: served, accounts: snap.accounts, gen: gen, epoch: epoch, durable: through}, true, nil
+	return &Read{View: view, Level: served, accounts: snap.accounts, gen: gen, epoch: epoch, durable: through, recent: snap.recent}, true, nil
 }
 
 func (r *Read) valid() bool {

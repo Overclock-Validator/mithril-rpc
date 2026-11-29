@@ -44,7 +44,7 @@ func TestSimulateTransactionsCarriesState(t *testing.T) {
 		recipient:              {Key: recipient, Owner: addresses.SystemProgramAddr, Lamports: 9_000_000, RentEpoch: math.MaxUint64},
 		solana.SystemProgramID: system1,
 	}
-	rpc.InitTransactionReplayer(&pastBankReplayer{bank: &replay.HistoryBank{
+	replayer := &pastBankReplayer{bank: &replay.HistoryBank{
 		Bank: server.rootedBank.Load().executionBank,
 		Read: func(_ context.Context, keys []solana.PublicKey) ([]*accounts.Account, error) {
 			out := make([]*accounts.Account, len(keys))
@@ -53,7 +53,8 @@ func TestSimulateTransactionsCarriesState(t *testing.T) {
 			}
 			return out, nil
 		},
-	}})
+	}}
+	rpc.InitTransactionReplayer(replayer)
 	endpoint := httptest.NewServer(rpc)
 	t.Cleanup(endpoint.Close)
 
@@ -98,8 +99,10 @@ func TestSimulateTransactionsCarriesState(t *testing.T) {
 	require.NotNil(t, alone.Value.Results[0].Err)
 	require.Equal(t, 0, *alone.Value.FailedIndex)
 
+	before := len(replayer.asked)
 	run, failure := call([]string{fund, spend, again, tooMuch, fund}, map[string]any{"slot": 100})
 	require.Empty(t, failure)
+	require.Equal(t, before+1, len(replayer.asked), "the past bank is rebuilt once for the request, not once per transaction")
 	require.Equal(t, uint64(100), run.Context.Slot)
 	require.Len(t, run.Value.Results, 4, "the transaction after the failure does not run")
 	require.Equal(t, 3, *run.Value.FailedIndex)

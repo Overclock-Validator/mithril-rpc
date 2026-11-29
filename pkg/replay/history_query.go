@@ -234,18 +234,51 @@ func (q *CheckpointQuerier) historySource(slot uint64) (*historyAccounts, error)
 		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
 	}
 	// The durable store first, then history: see historyAccounts.
-	boundaries, err := q.DB.CheckpointBoundaries()
+	view, err := q.newestView()
 	if err != nil {
 		return nil, err
 	}
-	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
+	if view == nil || view.ThroughSlot() < slot {
 		return nil, fmt.Errorf("%w: slot %d is not folded yet", errHistoryCannotAnswer, slot)
+	}
+	return &historyAccounts{store: store, view: view}, nil
+}
+
+// newestView returns a view of the durable store at its newest fold boundary,
+// nil when nothing is folded. Opening one reads the boundary's manifest and
+// takes two index snapshots, and every query answered from account history
+// needs one, so the view is kept and shared: thousands of cheap queries a
+// second, each opening its own, took time from the node's replay. A view is
+// safe to share and follows later folds by itself; it is opened again once
+// the store's committed state has changed (a fold, a rewind, a recovery) or
+// it is no longer at the fold watermark, which is what makes the newest
+// folded slots readable. Callers that arrive together open it once.
+func (q *CheckpointQuerier) newestView() (*accountsdb.CheckpointView, error) {
+	q.newestMu.Lock()
+	defer q.newestMu.Unlock()
+	version, stable := q.DB.CommittedAccountVersion()
+	if q.newest != nil && q.newest.ThroughSlot() == q.DB.DurableThrough() {
+		// While a change is being written the version is one past the state
+		// the view was opened on, and the watermark has not moved yet: the
+		// view is still the newest boundary's.
+		if (stable && version == q.newestVersion) || (!stable && version == q.newestVersion+1) {
+			return q.newest, nil
+		}
+	}
+	boundaries, err := q.DB.CheckpointBoundaries()
+	if err != nil || len(boundaries) == 0 {
+		return nil, err
 	}
 	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
 	if err != nil {
 		return nil, err
 	}
-	return &historyAccounts{store: store, view: view}, nil
+	// Kept only if the state did not change while it was opened; otherwise
+	// the next query opens its own.
+	if after, still := q.DB.CommittedAccountVersion(); stable && still && after == version {
+		q.newest, q.newestVersion = view, version
+	}
+	return view, nil
 }
 
 // bankFromHistory rebuilds the bank the folded block of record at left: a

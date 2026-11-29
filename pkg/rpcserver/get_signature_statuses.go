@@ -52,6 +52,15 @@ func (server *RpcServer) GetSignatureStatuses(ctx context.Context, p jsonrpc.Raw
 	if err != nil {
 		return GetSignatureStatusesResp{}, err
 	}
+	// Signature outcomes are kept from the wallet level up, and set before
+	// the server starts: without them this method can answer nothing, with
+	// or without a history search, so it says which setting is missing
+	// rather than "unavailable". Account history alone cannot stand in: it
+	// knows folded blocks only, and would call a transaction that landed a
+	// few seconds ago unknown.
+	if server.resultCache == nil {
+		return GetSignatureStatusesResp{}, &methodNotServedError{method: "getSignatureStatuses", level: "wallet"}
+	}
 	if history && server.transactionHistory == nil && server.transactionReplayer == nil {
 		return GetSignatureStatusesResp{}, &transactionHistoryNotAvailableError{}
 	}

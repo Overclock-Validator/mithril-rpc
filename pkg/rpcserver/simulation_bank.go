@@ -179,7 +179,12 @@ func (source viewSimulationSource) GetAccountWithDataLimit(_ uint64, key solana.
 // blockhash queue and epoch stakes. Sysvars are read as accounts at the view's
 // slot, so views retain no sysvar snapshot.
 func viewExecutionBank(ctx context.Context, r *bankview.Read) (*replay.ChainTipSnapshot, error) {
-	view := r.View
+	return viewExecutionBankAt(ctx, r, r.View)
+}
+
+// viewExecutionBankAt is viewExecutionBank for view, the bank of r's own slot
+// or of an earlier slot r still retains (bankview.Read.ViewAtSlot).
+func viewExecutionBankAt(ctx context.Context, r *bankview.Read, view *bankview.View) (*replay.ChainTipSnapshot, error) {
 	if view.Features == nil {
 		return nil, fmt.Errorf("bank %d has no feature set", view.Slot)
 	}
@@ -188,7 +193,7 @@ func viewExecutionBank(ctx context.Context, r *bankview.Read) (*replay.ChainTipS
 		keys = append(keys, key)
 		return nil
 	})
-	found, err := r.Accounts(ctx, keys)
+	found, err := r.AccountsAtSlot(ctx, keys, view.Slot, bankview.NoDataLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +228,10 @@ type simulatePast struct {
 	// runs on the clock of the block after it, as a transaction landing
 	// after that slot would.
 	frozenClock bool
+	// keepBank makes a request of several simulations rebuild the folded
+	// slot's bank once: the first that needs it leaves it in bank.
+	keepBank bool
+	bank     *replay.HistoryBank
 }
 
 // accountOverride replaces fields of one account before a simulation; a nil
@@ -404,14 +413,44 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 	}
 	var err error
 	if past != nil {
-		// A past slot is fixed: no bank view has to stay valid around it.
-		var from *replay.HistoryBank
-		if from, err = server.pastBank(ctx, past.slot); err == nil {
-			bank = from.Bank
-			if !past.frozenClock && from.Next != nil {
-				bank = from.Next
+		// A finalized slot not folded yet is read from the bank views, like
+		// the tip; a folded one from account history, where it is fixed and
+		// no bank view has to stay valid around it.
+		unfolded := false
+		if past.bank == nil {
+			var answered bool
+			answered, err = server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+				unfolded = false
+				at, next, ok := unfoldedSlot(r, past.slot)
+				if !ok {
+					return nil
+				}
+				unfolded = true
+				var err error
+				if bank, err = unfoldedExecutionBank(ctx, r, at, next, past.frozenClock); err != nil {
+					return err
+				}
+				slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, viewAtSlotSimulationSource{r: r, slot: at.Slot}, tx, responseKeys, captureExecution, replaced)
+				return err
+			})
+			// A read that was never valid captured nothing usable.
+			unfolded = unfolded && answered
+		}
+		if err == nil && !unfolded {
+			from := past.bank
+			if from == nil {
+				from, err = server.pastBank(ctx, past.slot)
 			}
-			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, from, tx, responseKeys, captureExecution, replaced)
+			if err == nil {
+				if past.keepBank {
+					past.bank = from
+				}
+				bank = from.Bank
+				if !past.frozenClock && from.Next != nil {
+					bank = from.Next
+				}
+				slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, from, tx, responseKeys, captureExecution, replaced)
+			}
 		}
 	} else {
 		err = server.readView(ctx, conf, func(r *bankview.Read) error {

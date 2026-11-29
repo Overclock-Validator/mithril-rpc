@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	b "github.com/Overclock-Validator/mithril/pkg/block"
+	"github.com/Overclock-Validator/mithril/pkg/history"
 	"github.com/Overclock-Validator/mithril/pkg/turbine"
 	"github.com/gagliardetto/solana-go"
 )
@@ -33,10 +34,11 @@ func (q *CheckpointQuerier) locate(ctx context.Context, signature solana.Signatu
 	if store == nil {
 		return nil, 0, ErrNoSignatureIndex
 	}
-	candidates, _, _, complete, err := store.TransactionsBySignature(signature[:])
+	candidates, indexedFrom, _, complete, err := store.TransactionsBySignature(signature[:])
 	if err != nil {
 		return nil, 0, fmt.Errorf("signature index: %w", err)
 	}
+	complete = complete && signatureIndexReachesBack(store, indexedFrom)
 	var unread error
 	// Newest first: a block's shreds are likelier to still be here.
 	for i := len(candidates) - 1; i >= 0; i-- {
@@ -71,6 +73,17 @@ func (q *CheckpointQuerier) locate(ctx context.Context, signature solana.Signatu
 		return nil, 0, ErrSignatureIndexIncomplete
 	}
 	return nil, 0, nil
+}
+
+// signatureIndexReachesBack reports whether the signature index, unbroken
+// from indexedFrom to the newest fold, starts where account history does. A
+// fold recorded without its signatures (one made by a build that did not
+// index a forced fold, or whose index file was damaged) leaves the folds
+// before it outside that span: a transaction in them would not be found, so
+// "no candidate" does not mean "no such transaction".
+func signatureIndexReachesBack(store *history.Store, indexedFrom uint64) bool {
+	first, _, held := store.Range()
+	return !held || indexedFrom <= first
 }
 
 // FindTransaction answers for a transaction known only by its signature, by

@@ -83,7 +83,17 @@ func transactionHistoryDir(watched bool) string {
 // databases open; the caller must exit without racing their remaining users.
 func stopNodeOptionalRPC(server *rpcserver.RpcServer, session *replay.TransactionHistorySession, store *transactionhistory.Store, results *replay.TransactionResultSession) (bool, error) {
 	if store == nil && results == nil {
-		return true, nil
+		// Neither of those stores, but a server that answers by replay (or
+		// any other profile whose handlers can be joined) still reads the
+		// accounts store the caller is about to close: stop it first. The
+		// default profile has handlers that cannot be joined and keeps its
+		// existing exit.
+		if server == nil || !server.JoinsOnShutdown() {
+			return true, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return server.Shutdown(ctx)
 	}
 	if server == nil || (store != nil && session == nil) {
 		return false, errors.New("optional RPC has no server or history replay owner")

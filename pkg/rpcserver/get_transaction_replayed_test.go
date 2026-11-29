@@ -45,6 +45,10 @@ func (f fakeTransactionReplayer) BlockHeader(context.Context, uint64) (*replay.B
 	return nil, replay.ErrSlotNotCheckpointed
 }
 
+func (f fakeTransactionReplayer) BlockHeaderOnly(context.Context, uint64) (*replay.BlockReplay, error) {
+	return nil, replay.ErrSlotNotCheckpointed
+}
+
 func (f fakeTransactionReplayer) FindTransaction(_ context.Context, signature solana.Signature) (*replay.TransactionReplay, error) {
 	return f(signature)
 }
@@ -161,7 +165,9 @@ func TestSignatureStatusesAnswerThroughTheSignatureIndex(t *testing.T) {
 type fakeBlockReplayer struct {
 	fakeTransactionReplayer
 	executed, headers int
-	block             func(slot uint64, executed bool) (*replay.BlockReplay, error)
+	// headersOnly counts the header reads that asked for no signatures.
+	headersOnly int
+	block       func(slot uint64, executed bool) (*replay.BlockReplay, error)
 }
 
 func (f *fakeBlockReplayer) ReplayBlock(_ context.Context, slot uint64) (*replay.BlockReplay, error) {
@@ -171,6 +177,12 @@ func (f *fakeBlockReplayer) ReplayBlock(_ context.Context, slot uint64) (*replay
 
 func (f *fakeBlockReplayer) BlockHeader(_ context.Context, slot uint64) (*replay.BlockReplay, error) {
 	f.headers++
+	return f.block(slot, false)
+}
+
+func (f *fakeBlockReplayer) BlockHeaderOnly(_ context.Context, slot uint64) (*replay.BlockReplay, error) {
+	f.headers++
+	f.headersOnly++
 	return f.block(slot, false)
 }
 

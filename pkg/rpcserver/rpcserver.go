@@ -146,11 +146,14 @@ type RpcServer struct {
 	historyWatched               atomic.Int64
 	transactionHistoryReads      chan struct{}
 	transactionHistoryResponses  chan struct{}
-	queryResponses               chan struct{}
-	resultCache                  *txstatus.ResultCache
-	lifecycleMu                  sync.Mutex
-	lifecycle                    *rpcServerLifecycle
-	lifecycleStopped             bool
+	// historyResponseWait is how long a history answer queues for a response
+	// permit; zero refuses at once.
+	historyResponseWait time.Duration
+	queryResponses      chan struct{}
+	resultCache         *txstatus.ResultCache
+	lifecycleMu         sync.Mutex
+	lifecycle           *rpcServerLifecycle
+	lifecycleStopped    bool
 
 	leaderTPUCacheMu         sync.RWMutex
 	leaderTPUByIdentity      map[solana.PublicKey]tpuEndpoint
@@ -626,11 +629,15 @@ func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deadline := time.Now().Add(historyResponseTimeout)
 	queryResponse := newResponseOwner(r.Context(), w, rpcServer.queryResponses, deadline)
 	if queryResponse != nil {
+		// Two at a time, since one answer can be tens of MiB, but a call
+		// that finds both taken waits briefly instead of failing at once.
+		queryResponse.wait = queryResponseWait
 		r = r.WithContext(context.WithValue(r.Context(), queryResponseKey{}, queryResponse))
 	}
 	var historyResponse *historyResponseOwner
 	if rpcServer.transactionHistoryResponses != nil {
 		historyResponse = newResponseOwner(r.Context(), w, rpcServer.transactionHistoryResponses, deadline)
+		historyResponse.wait = rpcServer.historyResponseWait
 		r = r.WithContext(context.WithValue(r.Context(), historyResponseKey{}, historyResponse))
 	}
 	defer func() {

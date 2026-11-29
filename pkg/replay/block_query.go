@@ -141,11 +141,22 @@ func blockSignatures(block *b.Block) []solana.Signature {
 // rewards and no transaction results. A block account history cannot
 // describe is replayed instead (the result then has Executed set).
 func (q *CheckpointQuerier) BlockHeader(ctx context.Context, slot uint64) (*BlockReplay, error) {
+	return q.blockHeader(ctx, slot, true)
+}
+
+// BlockHeaderOnly is BlockHeader without the list of signatures: the block's
+// shreds are then neither read nor decoded, and the answer does not depend
+// on the node still holding them. The result has SignaturesMissing set.
+func (q *CheckpointQuerier) BlockHeaderOnly(ctx context.Context, slot uint64) (*BlockReplay, error) {
+	return q.blockHeader(ctx, slot, false)
+}
+
+func (q *CheckpointQuerier) blockHeader(ctx context.Context, slot uint64, signatures bool) (*BlockReplay, error) {
 	if err := q.ready(); err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	result, err := q.headerFromHistory(ctx, slot)
+	result, err := q.headerFromHistory(ctx, slot, signatures)
 	if err == nil {
 		result.Total = time.Since(start)
 		return result, nil
@@ -156,22 +167,18 @@ func (q *CheckpointQuerier) BlockHeader(ctx context.Context, slot uint64) (*Bloc
 	return q.ReplayBlock(ctx, slot)
 }
 
-func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) (*BlockReplay, error) {
+func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64, wantSignatures bool) (*BlockReplay, error) {
 	store := q.DB.History()
 	if store == nil {
 		return nil, fmt.Errorf("%w: account history is off", errHistoryCannotAnswer)
 	}
 	// The durable store first, then history: see historyAccounts.
-	boundaries, err := q.DB.CheckpointBoundaries()
+	view, err := q.newestView()
 	if err != nil {
 		return nil, err
 	}
-	if len(boundaries) == 0 || boundaries[len(boundaries)-1] < slot {
+	if view == nil || view.ThroughSlot() < slot {
 		return nil, ErrSlotNotCheckpointed
-	}
-	view, err := q.DB.OpenCheckpointView(boundaries[len(boundaries)-1])
-	if err != nil {
-		return nil, err
 	}
 	target, err := store.BankAt(slot)
 	if errors.Is(err, history.ErrNoBank) {
@@ -194,22 +201,24 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64) 
 	// signatures needs the block's shreds, which the node may no longer
 	// hold: the header is still answered, marked as lacking them.
 	var signatures []solana.Signature
-	signaturesMissing := false
-	packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		signaturesMissing = true
-	case err != nil:
-		return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
-	default:
-		block, err := turbine.BlockFromSpooledPackets(slot, packets)
-		if err != nil {
-			return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
+	signaturesMissing := !wantSignatures
+	if wantSignatures {
+		packets, err := ReadSpooledSlot(slot, q.ShredDir, q.BlockDir, q.ArchiveDir)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			signaturesMissing = true
+		case err != nil:
+			return nil, fmt.Errorf("read spooled slot %d: %w", slot, err)
+		default:
+			block, err := turbine.BlockFromSpooledPackets(slot, packets)
+			if err != nil {
+				return nil, fmt.Errorf("decode spooled slot %d: %w", slot, err)
+			}
+			if block.Blockhash != target.Blockhash {
+				return nil, fmt.Errorf("%w: the spooled block at slot %d is not the folded one", errHistoryCannotAnswer, slot)
+			}
+			signatures = blockSignatures(block)
 		}
-		if block.Blockhash != target.Blockhash {
-			return nil, fmt.Errorf("%w: the spooled block at slot %d is not the folded one", errHistoryCannotAnswer, slot)
-		}
-		signatures = blockSignatures(block)
 	}
 	source := &historyAccounts{store: store, view: view}
 	clock, err := source.at(ctx, slot, []solana.PublicKey{sealevel.SysvarClockAddr})

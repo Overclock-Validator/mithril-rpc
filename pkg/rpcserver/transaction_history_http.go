@@ -12,6 +12,10 @@ import (
 
 const historyResponseTimeout = 30 * time.Second
 
+// queryResponseWait is how long getBlocks, getMultipleAccounts and
+// getSignatureStatuses queue for one of their two response permits.
+const queryResponseWait = 250 * time.Millisecond
+
 type historyResponseKey struct{}
 type queryResponseKey struct{}
 
@@ -25,6 +29,8 @@ type historyResponseOwner struct {
 	deadline   time.Time
 	calls      int
 	acquired   bool
+	// wait is how long a call queues for a permit before it is refused.
+	wait time.Duration
 }
 
 func historyResponseContext(ctx context.Context, w http.ResponseWriter, slots chan struct{}) (context.Context, *historyResponseOwner) {
@@ -80,7 +86,18 @@ func (owner *historyResponseOwner) acquire(ctx context.Context, unavailable erro
 	select {
 	case owner.slots <- struct{}{}:
 	default:
-		return unavailable
+		if owner.wait <= 0 {
+			return unavailable
+		}
+		wait := time.NewTimer(owner.wait)
+		defer wait.Stop()
+		select {
+		case owner.slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait.C:
+			return unavailable
+		}
 	}
 	if err := owner.controller.SetWriteDeadline(owner.deadline); err != nil {
 		<-owner.slots

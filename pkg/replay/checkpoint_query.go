@@ -96,6 +96,12 @@ type CheckpointQuerier struct {
 	featuresMu      sync.Mutex
 	featureKeys     []solana.PublicKey
 	featureAccounts map[uint64][]*accounts.Account
+	// newest is the view of the durable store at its newest fold boundary,
+	// kept while the store's committed state is at newestVersion
+	// (newestView).
+	newestMu      sync.Mutex
+	newest        *accountsdb.CheckpointView
+	newestVersion uint64
 	// lastHistoryDisagreement is the latest result that did not match.
 	lastHistoryDisagreement atomic.Value
 }

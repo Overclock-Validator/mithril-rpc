@@ -87,6 +87,11 @@ func (rpcServer *RpcServer) SimulateTransactions(ctx context.Context, p jsonrpc.
 	}
 	defer release()
 
+	if conf.past != nil {
+		// Every transaction runs on the same past slot: its bank is rebuilt
+		// from account history once, not once per transaction.
+		conf.past.keepBank = true
+	}
 	deadline := time.Now().Add(simulateTransactionsTimeLimit)
 	carried := make(map[solana.PublicKey]accountOverride)
 	out := SimulateTransactionsResp{Value: SimulateTransactionsRespValue{Results: make([]SimulateTransactionRespValue, 0, len(txs))}}

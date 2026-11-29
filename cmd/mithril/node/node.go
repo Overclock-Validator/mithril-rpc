@@ -2731,6 +2731,12 @@ postBootstrap:
 	if historyErr != nil {
 		klog.Fatalf("unable to open transaction history: %v", historyErr)
 	}
+	// Blocks at or before the snapshot slot can never be executed again on
+	// this node's state: shreds of them picked up while it bootstrapped are
+	// not worth compacting.
+	if mithrilState != nil {
+		turbine.SetBlockArchiveFloor(mithrilState.SnapshotSlot + 1)
+	}
 	var rpcServer *rpcserver.RpcServer
 	if rpcPort < 0 || rpcPort > 65535 {
 		klog.Fatalf("invalid port: %d", rpcPort)
@@ -2751,8 +2757,10 @@ postBootstrap:
 			// (storage.block_retention_slots). Without recorded hints
 			// (MITHRIL_REPLAY_HINTS=1) a transaction lookup replays its fold,
 			// which takes seconds; block time, headers, whole blocks and
-			// simulation on a past slot need no hints.
-			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1, NoHints: !replay.ReplayHintsEnabled()})
+			// simulation on a past slot need no hints. A whole-block
+			// query (getBlock with transactions or rewards) may use more
+			// threads when rpc.block_replay_workers says so.
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1, BlockWorkers: min(max(config.GetInt("rpc.block_replay_workers"), 1), 64), NoHints: !replay.ReplayHintsEnabled()})
 		}
 		if historySession != nil {
 			historySession.SetWatch(rpcWatch)
