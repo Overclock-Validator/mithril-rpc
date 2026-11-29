@@ -283,7 +283,8 @@ func alpenglowAddrForGossip(bindAddr string) string {
 // defaultBlockRetentionSlots is how many slots of raw shreds a node keeps
 // behind replay unless storage.block_retention_slots says otherwise: 64
 // folds of 128 slots, the span of the rewind horizon and of one account
-// history segment, about 55 minutes and 10 GiB on mainnet.
+// history segment, about 55 minutes and, at the 0.55 MB of
+// shreds a mainnet slot measured, about 4.5 GiB.
 const defaultBlockRetentionSlots = 8192
 
 // catchupShredSpoolDir places the disposable verified-shred spool on the
