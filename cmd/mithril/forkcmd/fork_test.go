@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/features"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
@@ -63,6 +65,13 @@ func clockData(slot uint64, unix int64) []byte {
 // the datasource's slot, closes a slot before a time travel, and keeps its own
 // programs until they are reset.
 func fakeSurfpool(args []string) {
+	patched := os.Getenv("FORK_FAKE_SURFPOOL") == "patched"
+	if len(args) > 1 && args[1] == "--help" {
+		if patched {
+			fmt.Println("      --bank-sysvars <PATH>")
+		}
+		return
+	}
 	flags := map[string]string{}
 	for i := 0; i < len(args)-1; i++ {
 		if strings.HasPrefix(args[i], "--") {
@@ -86,6 +95,14 @@ func fakeSurfpool(args []string) {
 	var mu sync.Mutex
 	open, unix, reset := info.AbsoluteSlot+1, int64(1), map[string]bool{}
 	keep := os.Getenv("FORK_FAKE_SURFPOOL") == "keeps"
+	var opening map[string]string
+	if path := flags["--bank-sysvars"]; path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(raw, &opening) != nil || !patched {
+			os.Exit(4)
+		}
+		unix = 2 // its clock is paused
+	}
 	go func() {
 		for range time.Tick(20 * time.Millisecond) { // the clock runs until it is paused
 			mu.Lock()
@@ -135,7 +152,10 @@ func fakeSurfpool(args []string) {
 				return
 			}
 			for i, key := range keys {
-				if key == clockSysvar {
+				names := map[string]string{clockSysvar: "clock", slotHashesSysvar: "slotHashes", blockhashSysvar: "recentBlockhashes"}
+				if opening != nil && names[key] != "" {
+					got[i].Data = []string{opening[names[key]], "base64"}
+				} else if key == clockSysvar {
 					got[i] = acct("Sysvar1111111111111111111111111111111111111", clockData(open, unix))
 				} else if got[i] != nil && (!reset[key] || keep) {
 					got[i].Data = []string{"b3du", "base64"}
@@ -151,6 +171,61 @@ func fakeSurfpool(args []string) {
 	<-stop
 }
 
+func slotHashesOf(slots ...uint64) []byte {
+	var sh sealevel.SysvarSlotHashes
+	for _, slot := range slots {
+		sh = append(sh, sealevel.SlotHash{Slot: slot, Hash: solana.Hash{byte(slot)}})
+	}
+	return sh.MustMarshal()
+}
+
+// A Surfpool that takes the opening sysvars gets the cluster's, and is not
+// started early.
+func TestForkWithRecordedSysvars(t *testing.T) {
+	self, err := os.Executable()
+	require.NoError(t, err)
+	t.Setenv("FORK_FAKE_SURFPOOL", "patched")
+	node := fakeNode(t, 5000)
+	for _, tc := range []struct {
+		open     uint64
+		unix     int64
+		own      bool
+		recorded bool
+	}{{5001, 1700000000, false, true}, {5007, 1600000000, false, true}, {5001, 1700000000, true, false}} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var log lockedLog
+		opts := options{rpc: node.URL + "/node", slot: 5000, open: tc.open, port: freePort(t), surfpool: self, ownHashes: tc.own, pause: true,
+			stdout: io.Discard, stderr: &log, startTimeout: 10 * time.Second}
+		if tc.unix != 1700000000 {
+			opts.unixTime = tc.unix
+		}
+		var got []*account
+		opts.ready = func() {
+			local := &client{url: fmt.Sprintf("http://127.0.0.1:%d", opts.port)}
+			got, _ = local.accounts(ctx, recordedSysvars)
+			cancel()
+		}
+		require.NoError(t, run(ctx, opts), log.String())
+		require.Equal(t, tc.recorded, strings.Contains(log.String(), "the cluster's recent hashes"))
+		require.Len(t, got, 3)
+		data, err := got[0].bytes()
+		require.NoError(t, err)
+		slot, unix, err := clockTime(data)
+		require.NoError(t, err)
+		require.Equal(t, tc.open, slot)
+		require.Equal(t, tc.unix, unix)
+		if tc.recorded {
+			data, err = got[1].bytes()
+			require.NoError(t, err)
+			var sh sealevel.SysvarSlotHashes
+			require.NoError(t, sh.UnmarshalWithDecoder(bin.NewBinDecoder(data)))
+			require.Equal(t, uint64(5000), sh[0].Slot) // the forked block's own hash
+			require.Equal(t, [32]byte(solana.Hash{77}), [32]byte(sh[0].Hash))
+			require.Equal(t, uint64(4998), sh[1].Slot)
+		}
+	}
+}
+
 // fakeNode is a Mithril node pinned at slot 5000.
 func fakeNode(t *testing.T, slot uint64) *httptest.Server {
 	programData := solana.PublicKey{42}
@@ -160,6 +235,8 @@ func fakeNode(t *testing.T, slot uint64) *httptest.Server {
 	second := solana.PublicKey(features.AllFeatureGates[1].Address).String()
 	store := map[string]*account{
 		clockSysvar:          acct("Sysvar1111111111111111111111111111111111111", clockData(slot, 1700000000)),
+		slotHashesSysvar:     acct("Sysvar1111111111111111111111111111111111111", slotHashesOf(4998, 4995)),
+		blockhashSysvar:      acct("Sysvar1111111111111111111111111111111111111", []byte("recent blockhashes")),
 		bundledPrograms[0]:   acct(upgradeableOwner, tok),
 		programData.String(): acct(upgradeableOwner, []byte("cluster's token program")),
 		bundledPrograms[3]:   acct("BPFLoader2111111111111111111111111111111111", []byte("memo")),
@@ -174,6 +251,8 @@ func fakeNode(t *testing.T, slot uint64) *httptest.Server {
 		var c rpcCall
 		json.NewDecoder(r.Body).Decode(&c)
 		switch c.Method {
+		case "getBankHash":
+			answer(w, solana.Hash{77}.String(), nil)
 		case "getEpochInfo":
 			answer(w, epochInfo{AbsoluteSlot: slot, BlockHeight: 4500, SlotIndex: slot, SlotsInEpoch: 432000}, nil)
 		case "getMultipleAccounts":
@@ -337,7 +416,7 @@ func TestDatasourceSplitsLargeReads(t *testing.T) {
 		answer(w, map[string]any{"context": map[string]any{"slot": 7}, "value": []any{v}}, nil)
 	}))
 	defer node.Close()
-	front := httptest.NewServer(datasource(node.URL, 256))
+	front := httptest.NewServer(datasource(node.URL, func(i epochInfo) epochInfo { return i }))
 	defer front.Close()
 	post := func(keys string) string {
 		calls = 0

@@ -29,6 +29,7 @@ const (
 var pinnedMethods = map[string]struct{}{
 	"getAccountInfo":      {},
 	"getBalance":          {},
+	"getBankHash":         {},
 	"getBlockHeight":      {},
 	"getEpochInfo":        {},
 	"getEpochSchedule":    {},

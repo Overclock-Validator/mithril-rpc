@@ -26,7 +26,7 @@ func TestPinnedEndpoint(t *testing.T) {
 	hs, err := history.Open(t.TempDir(), history.Options{})
 	require.NoError(t, err)
 	require.NoError(t, db.SetHistory(hs))
-	db.StageHistoryBank(&history.BankData{Slots: []history.SlotBank{{Slot: 101, BlockHeight: 61}, {Slot: 103, BlockHeight: 62}}})
+	db.StageHistoryBank(&history.BankData{Slots: []history.SlotBank{{Slot: 101, BlockHeight: 61, Bankhash: [32]byte{1}}, {Slot: 103, BlockHeight: 62, Bankhash: [32]byte{3}}}})
 	_, err = db.CommitBatch([]accounts.SlotDelta{
 		{Slot: 101, Delta: []*accounts.Account{{Key: a, Lamports: 11}}},
 		{Slot: 103, Delta: []*accounts.Account{{Key: a, Lamports: 12}, {Key: b, Lamports: 5}}},
@@ -84,6 +84,9 @@ func TestPinnedEndpoint(t *testing.T) {
 		var epoch GetEpochInfoResp
 		result(path, "getEpochInfo", `[]`, &epoch)
 		require.Equal(t, GetEpochInfoResp{AbsoluteSlot: tc.slot, BlockHeight: tc.height, Epoch: 3, SlotIndex: tc.slot - 96, SlotsInEpoch: 32}, epoch)
+		var bankHash string
+		result(path, "getBankHash", fmt.Sprintf("[%d]", tc.slot), &bankHash)
+		require.Equal(t, solana.Hash{byte(tc.slot - 100)}.String(), bankHash)
 		var genesis string
 		result(path, "getGenesisHash", `[]`, &genesis)
 		require.Equal(t, solana.Hash{9}.String(), genesis)
@@ -100,6 +103,8 @@ func TestPinnedEndpoint(t *testing.T) {
 		{"/at/101", "getBalance", fmt.Sprintf(`["%s",{"slot":103}]`, a), "pinned to slot 101"},
 		{"/at/101", "getBalance", fmt.Sprintf(`["%s",{"minContextSlot":102}]`, a), "Minimum context slot"},
 		{"/at/101", "getSlot", `[{"minContextSlot":102}]`, "Minimum context slot"},
+		{"/at/101", "getBankHash", `[103]`, "pinned to slot 101"},
+		{"/at/102", "getBankHash", `[102]`, "no recorded block"},
 		{"/at/102", "getEpochInfo", `[]`, "no recorded block"},
 		{"/at/104", "getEpochInfo", `[]`, "not folded yet"},
 		{"/at/99", "getEpochInfo", `[]`, "outside recorded account history"},

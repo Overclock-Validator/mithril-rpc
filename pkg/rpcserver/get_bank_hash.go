@@ -24,6 +24,17 @@ func (rpcServer *RpcServer) GetBankHash(ctx context.Context, p jsonrpc.RawParams
 		return "", &InvalidParamsError{Message: "getBankHash requires an unsigned integer slot"}
 	}
 
+	if pinned, ok := pinnedSlot(ctx); ok {
+		if *slot != pinned {
+			return "", &InvalidParamsError{Message: fmt.Sprintf("slot %d asked of an endpoint pinned to slot %d", *slot, pinned)}
+		}
+		bank, err := rpcServer.pinnedBank(ctx, commitmentConfig{})
+		if err != nil {
+			return "", err
+		}
+		return base58.Encode(bank.Bankhash[:]), nil
+	}
+
 	bankHash, err := rpcServer.acctsDb.GetBankHashForSlot(*slot)
 	if err != nil {
 		return "", fmt.Errorf("unable to retrieve bankhash for slot %d", *slot)

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,12 +24,16 @@ import (
 	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/features"
+	"github.com/Overclock-Validator/mithril/pkg/sealevel"
+	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 	"github.com/spf13/cobra"
 )
 
 const (
 	clockSysvar      = "SysvarC1ock11111111111111111111111111111111"
+	slotHashesSysvar = "SysvarS1otHashes111111111111111111111111111"
+	blockhashSysvar  = "SysvarRecentB1ockHashes11111111111111111111"
 	featureProgram   = "Feature111111111111111111111111111111111111"
 	upgradeableOwner = "BPFLoaderUpgradeab1e11111111111111111111111"
 
@@ -59,10 +64,11 @@ type options struct {
 	unixTime            int64
 	port                uint16
 	pause, keepFeatures bool
-	tui                 bool
+	tui, ownHashes      bool
 	extra               []string
 	stdout, stderr      io.Writer
-	ready               func() // for tests
+	ready               func()   // for tests
+	recorded            []string // the opening sysvars, when Surfpool takes them
 	startTimeout        time.Duration
 }
 
@@ -78,8 +84,10 @@ node must keep account history (rpc.account_history) that covers the slot.
 
 The network opens at the slot after the pinned one, with the pinned slot's
 time and its active features, and with the programs Surfpool bundles replaced
-by the ones on the cluster at that slot. Blockhashes and slot hashes are
-Surfpool's own, so results are close to mainnet's, not exact.
+by the ones on the cluster at that slot. Stock Surfpool makes up its own
+blockhashes and slot hashes and starts the epoch at the fork, so a program that
+reads those can differ. With a Surfpool that takes --bank-sysvars the fork
+opens with the cluster's.
 
 Arguments after -- are passed to "surfpool start".`,
 		Args: cobra.ArbitraryArgs,
@@ -98,6 +106,7 @@ Arguments after -- are passed to "surfpool start".`,
 	f.Uint16Var(&opts.port, "port", 8999, "Port of the local network's RPC (WebSocket on the next port)")
 	f.BoolVar(&opts.pause, "pause", false, "Leave the network's clock stopped at the opening slot")
 	f.BoolVar(&opts.keepFeatures, "surfpool-features", false, "Keep Surfpool's own feature set instead of the slot's")
+	f.BoolVar(&opts.ownHashes, "surfpool-hashes", false, "Keep Surfpool's own hashes even if it can take the cluster's")
 	f.BoolVar(&opts.tui, "tui", false, "Show Surfpool's terminal dashboard")
 	f.StringVar(&opts.surfpool, "surfpool", "surfpool", "Surfpool program to run")
 	_ = cmd.MarkFlagRequired("slot")
@@ -380,7 +389,7 @@ func anySlice(raw []json.RawMessage) []any {
 
 // datasource serves Surfpool's reads: the node's pinned endpoint, with the
 // epoch info Surfpool starts from moved back.
-func datasource(target string, lead uint64) http.Handler {
+func datasource(target string, move func(epochInfo) epochInfo) http.Handler {
 	upstream := &http.Client{Timeout: 60 * time.Second}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -410,7 +419,7 @@ func datasource(target string, lead uint64) http.Handler {
 			var out map[string]json.RawMessage
 			var info epochInfo
 			if json.Unmarshal(answer, &out) == nil && out["result"] != nil && json.Unmarshal(out["result"], &info) == nil {
-				if moved, err := json.Marshal(startInfo(info, lead)); err == nil {
+				if moved, err := json.Marshal(move(info)); err == nil {
 					out["result"] = moved
 					if b, err := json.Marshal(out); err == nil {
 						answer = b
@@ -508,7 +517,33 @@ func run(ctx context.Context, opts options) error {
 	if err != nil {
 		return err
 	}
-	proxy := &http.Server{Handler: datasource(pinned, startLead), ReadHeaderTimeout: 10 * time.Second}
+	// With recorded sysvars the network opens at the fork; otherwise it starts
+	// early and travels there.
+	recorded := !opts.ownHashes && takesBankSysvars(ctx, opts.surfpool)
+	move := func(info epochInfo) epochInfo { return startInfo(info, startLead) }
+	if recorded {
+		file, want, err := bankSysvars(ctx, node, opts.slot, open, unix, data)
+		if err != nil {
+			return err
+		}
+		dir, err := os.MkdirTemp("", "mithril-fork-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		path := filepath.Join(dir, "bank-sysvars.json")
+		if err := os.WriteFile(path, file, 0o600); err != nil {
+			return err
+		}
+		opts.recorded = want
+		args = append(args, "--bank-sysvars", path)
+		move = func(info epochInfo) epochInfo {
+			info.SlotIndex += open - 1 - info.AbsoluteSlot
+			info.AbsoluteSlot = open - 1
+			return info
+		}
+	}
+	proxy := &http.Server{Handler: datasource(pinned, move), ReadHeaderTimeout: 10 * time.Second}
 	go proxy.Serve(listener)
 	defer proxy.Close()
 	args = append(args, "--rpc-url", "http://"+listener.Addr().String())
@@ -543,6 +578,9 @@ func run(ctx context.Context, opts options) error {
 	if !opts.keepFeatures {
 		fmt.Fprintf(opts.stderr, ", %d features active", active)
 	}
+	if recorded {
+		fmt.Fprint(opts.stderr, ", the cluster's recent hashes")
+	}
 	if opts.pause {
 		fmt.Fprint(opts.stderr, ", clock paused")
 	}
@@ -557,6 +595,59 @@ func run(ctx context.Context, opts options) error {
 	return err
 }
 
+// recordedSysvars are the sysvars a Surfpool that takes --bank-sysvars opens
+// with.
+var recordedSysvars = []string{clockSysvar, slotHashesSysvar, blockhashSysvar}
+
+// takesBankSysvars reports whether this Surfpool has --bank-sysvars.
+func takesBankSysvars(ctx context.Context, program string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, program, "start", "--help").CombinedOutput()
+	return bytes.Contains(out, []byte("--bank-sysvars"))
+}
+
+// bankSysvars is the --bank-sysvars file for the block at slot open, over the
+// bank of slot: what its transactions read. A block starts with its parent's
+// clock at its own slot, its parent's hash in SlotHashes, and its parent's
+// recent blockhashes. The second result is the data of recordedSysvars.
+func bankSysvars(ctx context.Context, node *client, slot, open uint64, unix int64, clock []byte) ([]byte, []string, error) {
+	var encoded string
+	if err := node.call(ctx, "getBankHash", []any{slot}, &encoded); err != nil {
+		return nil, nil, err
+	}
+	bankHash, err := solana.HashFromBase58(encoded)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the node's bank hash: %w", err)
+	}
+	accts, err := node.accounts(ctx, recordedSysvars[1:])
+	if err != nil {
+		return nil, nil, err
+	}
+	if accts[0] == nil || accts[1] == nil {
+		return nil, nil, errors.New("the node has no SlotHashes or RecentBlockhashes sysvar at the slot")
+	}
+	data, err := accts[0].bytes()
+	if err != nil {
+		return nil, nil, err
+	}
+	var slotHashes sealevel.SysvarSlotHashes
+	if err := slotHashes.UnmarshalWithDecoder(bin.NewBinDecoder(data)); err != nil {
+		return nil, nil, fmt.Errorf("the SlotHashes sysvar: %w", err)
+	}
+	slotHashes.Update(open, slot, bankHash)
+	clock = slices.Clone(clock)
+	binary.LittleEndian.PutUint64(clock, open)
+	binary.LittleEndian.PutUint64(clock[32:], uint64(unix))
+	want := []string{
+		base64.StdEncoding.EncodeToString(clock),
+		base64.StdEncoding.EncodeToString(slotHashes.MustMarshal()),
+		accts[1].Data[0],
+	}
+	file, err := json.Marshal(map[string]string{"clock": want[0], "slotHashes": want[1], "recentBlockhashes": want[2]})
+	return file, want, err
+}
+
 // prepare turns a started Surfpool into the fork: its clock stopped, the
 // bundled programs replaced, then the opening slot and time set.
 func prepare(ctx context.Context, local, node *client, opts options, open uint64, unix int64) error {
@@ -564,7 +655,7 @@ func prepare(ctx context.Context, local, node *client, opts options, open uint64
 	var info epochInfo
 	for {
 		err := local.call(ctx, "getEpochInfo", []any{map[string]string{"commitment": "processed"}}, &info)
-		if err == nil && info.AbsoluteSlot > 0 && info.AbsoluteSlot+startLead+8 >= opts.slot {
+		if err == nil && info.AbsoluteSlot > 0 && info.AbsoluteSlot+startLead+8 >= opts.slot && (opts.recorded == nil || info.AbsoluteSlot == open) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -582,7 +673,17 @@ func prepare(ctx context.Context, local, node *client, opts options, open uint64
 	if err := resetPrograms(ctx, local, node); err != nil {
 		return err
 	}
-	if err := local.call(ctx, "surfnet_timeTravel", []any{map[string]any{"absoluteSlotAt": map[string]any{"slot": open, "timestamp": unix * 1000}}}, &info); err != nil {
+	if opts.recorded != nil {
+		got, err := local.accounts(ctx, recordedSysvars)
+		if err != nil {
+			return err
+		}
+		for i, key := range recordedSysvars {
+			if got[i] == nil || len(got[i].Data) == 0 || got[i].Data[0] != opts.recorded[i] {
+				return fmt.Errorf("Surfpool did not open with the cluster's %s", key)
+			}
+		}
+	} else if err := local.call(ctx, "surfnet_timeTravel", []any{map[string]any{"absoluteSlotAt": map[string]any{"slot": open, "timestamp": unix * 1000}}}, &info); err != nil {
 		return err
 	}
 	found, err := local.accounts(ctx, []string{clockSysvar})
