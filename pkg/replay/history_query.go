@@ -370,6 +370,13 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	if err != nil {
 		return nil, err
 	}
+	return q.coneFromHistory(ctx, from, slot, signature, start, nil)
+}
+
+// coneFromHistory runs one transaction's cone on a bank rebuilt from account
+// history and checks it. inspect, when given, sees the bank as the target left
+// it, after the check has passed.
+func (q *CheckpointQuerier) coneFromHistory(ctx context.Context, from *historyStart, slot uint64, signature solana.Signature, start time.Time, inspect func(*sealevel.SlotCtx, *b.Block, *blockCone, *TransactionReplay)) (*TransactionReplay, error) {
 	replay, block, source, parent, parts := from.replay, from.block, from.source, from.parent, from.parts
 	result := &TransactionReplay{Slot: slot, Signature: signature, Boundary: parent.Slot, BlocksReplayed: 1, FromHistory: true, HistorySetup: parts}
 	result.Setup = time.Since(start)
@@ -412,5 +419,8 @@ func (q *CheckpointQuerier) attemptHistory(ctx context.Context, slot uint64, sig
 	result.UsedHints, result.FromCone = true, true
 	result.BlockTransactions, result.ConeExecuted, result.ConeSkipped = len(block.Transactions), cone.executed, cone.skipped
 	result.ConeUnchecked, result.ConeUncheckedDiffer = cone.unchecked, cone.uncheckedDiffer
+	if inspect != nil {
+		inspect(slotCtx, block, cone, result)
+	}
 	return result, nil
 }

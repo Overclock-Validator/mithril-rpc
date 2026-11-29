@@ -121,6 +121,13 @@ type TransactionReplay struct {
 	LogMessages          []string
 	InnerInstructions    []InnerInstructionsList
 	ReturnData           *TransactionReturnData
+	// Index is the transaction's position in its block, Cone the positions
+	// of the block's transactions that ran to produce the answer (the target
+	// last), and PostAccounts the accounts the target changed, as it left
+	// them. Filled by ReplayBlockTransaction only.
+	Index        int
+	Cone         []int
+	PostAccounts []ReplayedAccount
 	// Record is the answer in the form transaction history stores and
 	// getTransaction encodes; RecordErr says why there is none.
 	Record    transactionhistory.Record
