@@ -118,6 +118,9 @@ type simulateTransactionConfig struct {
 	commitment             string
 	minContextSlot         *uint64
 	accounts               *simulateAccountsConfig
+	// continueOnError, for simulateTransactions only, keeps a sequence going
+	// past a transaction that fails.
+	continueOnError bool
 	// past, when set, simulates on the state after a folded slot (the slot,
 	// accountOverrides and frozenClock options, which are this node's own
 	// extensions). The simulation then runs as a transaction of the block
@@ -160,11 +163,34 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		return SimulateTransactionResp{}, err
 	}
 
+	if conf.continueOnError {
+		return SimulateTransactionResp{}, &InvalidParamsError{Message: "continueOnError is an option of simulateTransactions"}
+	}
+	tx, err := decodeSimulationTransaction(txStr, conf)
+	if err != nil {
+		return SimulateTransactionResp{}, err
+	}
+	if err := checkSimulateConfig(conf); err != nil {
+		return SimulateTransactionResp{}, err
+	}
+	release, err := rpcServer.acquireSimulation(ctx)
+	if err != nil {
+		return SimulateTransactionResp{}, err
+	}
+	defer release()
+	response, _, responseErr = rpcServer.simulateDecoded(ctx, tx, conf, nil)
+	return response, responseErr
+}
+
+// decodeSimulationTransaction decodes one request transaction, with Agave's
+// size limits and error texts.
+func decodeSimulationTransaction(txStr string, conf simulateTransactionConfig) (*solana.Transaction, error) {
+	var err error
 	// Validate the encoding name BEFORE attempting tx decode so a bad
 	// encoding surfaces as "unsupported encoding: …" not "failed to decode".
 	// Agave order: into_binary_encoding() runs before decode_and_deserialize.
 	if conf.encoding != "base58" && conf.encoding != "base64" {
-		return SimulateTransactionResp{}, &InvalidParamsError{
+		return nil, &InvalidParamsError{
 			Message: fmt.Sprintf("unsupported encoding: %s", conf.encoding),
 		}
 	}
@@ -175,14 +201,14 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	maxRawSize := legacyTransactionSize
 	if conf.encoding == "base58" {
 		if len(txStr) > maxEncodedSize {
-			return SimulateTransactionResp{}, &InvalidParamsError{
+			return nil, &InvalidParamsError{
 				Message: fmt.Sprintf("base58 encoded solana_transaction too large: %d bytes (max: encoded/raw %d/%d)", len(txStr), maxEncodedSize, maxRawSize),
 			}
 		}
 	} else {
 		maxEncodedSize, maxRawSize = base64TransactionSizeLimits(txStr)
 		if len(txStr) > maxEncodedSize {
-			return SimulateTransactionResp{}, &InvalidParamsError{
+			return nil, &InvalidParamsError{
 				Message: fmt.Sprintf("base64 encoded solana_transaction too large: %d bytes (max: encoded/raw %d/%d)", len(txStr), maxEncodedSize, maxRawSize),
 			}
 		}
@@ -195,22 +221,27 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		wire, err = base64.StdEncoding.DecodeString(txStr)
 	}
 	if err != nil {
-		return SimulateTransactionResp{}, &InvalidParamsError{Message: fmt.Sprintf("failed to decode transaction: %v", err)}
+		return nil, &InvalidParamsError{Message: fmt.Sprintf("failed to decode transaction: %v", err)}
 	}
 	if len(wire) > maxRawSize {
-		return SimulateTransactionResp{}, &InvalidParamsError{
+		return nil, &InvalidParamsError{
 			Message: fmt.Sprintf("decoded solana_transaction too large: %d bytes (max: %d bytes)", len(wire), maxRawSize),
 		}
 	}
 	tx, err := decodeTransactionExact(wire)
 	if err != nil {
-		return SimulateTransactionResp{}, &InvalidParamsError{Message: fmt.Sprintf("failed to decode transaction: %v", err)}
+		return nil, &InvalidParamsError{Message: fmt.Sprintf("failed to decode transaction: %v", err)}
 	}
 
+	return tx, nil
+}
+
+// checkSimulateConfig refuses option combinations Agave refuses.
+func checkSimulateConfig(conf simulateTransactionConfig) error {
 	// Conflict check runs after decode so a bad tx surfaces as "failed to
 	// decode" rather than masking the underlying issue.
 	if conf.sigVerify && conf.replaceRecentBlockhash {
-		return SimulateTransactionResp{}, &InvalidParamsError{
+		return &InvalidParamsError{
 			Message: "sigVerify may not be used with replaceRecentBlockhash",
 		}
 	}
@@ -218,17 +249,21 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	if conf.accounts != nil && conf.accounts.encoding != "" {
 		switch conf.accounts.encoding {
 		case "base58", "binary":
-			return SimulateTransactionResp{}, &InvalidParamsError{
+			return &InvalidParamsError{
 				Message: "base58 encoding not supported",
 			}
 		}
 	}
 
-	release, err := rpcServer.acquireSimulation(ctx)
-	if err != nil {
-		return SimulateTransactionResp{}, err
-	}
-	defer release()
+	return nil
+}
+
+// simulateDecoded simulates one decoded transaction. carried holds the
+// accounts earlier transactions of the same request left behind; the second
+// result is what this one leaves for the next: nil unless it succeeded.
+// The caller holds a simulation slot (acquireSimulation).
+func (rpcServer *RpcServer) simulateDecoded(ctx context.Context, tx *solana.Transaction, conf simulateTransactionConfig, carried map[solana.PublicKey]accountOverride) (response SimulateTransactionResp, left []*accounts.Account, responseErr error) {
+	var err error
 	var responseKeys []solana.PublicKey
 	if conf.accounts != nil {
 		for _, address := range conf.accounts.addresses {
@@ -237,25 +272,25 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 			}
 		}
 	}
-	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseKeys, true, conf.past)
+	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseKeys, true, conf.past, carried)
 	if err != nil {
-		return SimulateTransactionResp{}, err
+		return SimulateTransactionResp{}, nil, err
 	}
 	defer func() {
 		if view.err != nil {
-			response, responseErr = SimulateTransactionResp{}, view.err
+			response, left, responseErr = SimulateTransactionResp{}, nil, view.err
 		} else if err := ctx.Err(); err != nil {
-			response, responseErr = SimulateTransactionResp{}, err
+			response, left, responseErr = SimulateTransactionResp{}, nil, err
 		}
 	}()
 
 	var replacementBlockhash *ReplacementBlockhashPayload
 	if conf.replaceRecentBlockhash {
 		if bank.Slot > 0 && bank.BlockHeight == 0 {
-			return SimulateTransactionResp{}, fmt.Errorf("simulation blockhash context is not available for slot %d", slotCtx.Slot)
+			return SimulateTransactionResp{}, nil, fmt.Errorf("simulation blockhash context is not available for slot %d", slotCtx.Slot)
 		}
 		if bank.BlockHeight > ^uint64(0)-sysvar.MaxProcessingAge {
-			return SimulateTransactionResp{}, fmt.Errorf("blockhash expiry height overflows at slot %d", slotCtx.Slot)
+			return SimulateTransactionResp{}, nil, fmt.Errorf("blockhash expiry height overflows at slot %d", slotCtx.Slot)
 		}
 		tx.Message.RecentBlockhash = bank.LastBlockhash
 		if resolved != nil {
@@ -271,7 +306,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	// resolved loadedAddresses, not empty arrays.
 	if lookupErr != nil {
 		metrics.GlobalSimulate.AddressLookupFails.Inc()
-		return earlyFailResponse(lookupErr, replacementBlockhash, conf, tx, slotCtx.Slot), nil
+		return earlyFailResponse(lookupErr, replacementBlockhash, conf, tx, slotCtx.Slot), nil, nil
 	}
 	tx = resolved
 
@@ -281,13 +316,13 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	// transaction-version feature gate. This must not depend on sigVerify.
 	if err := txverify.SanitizeTransaction(tx); err != nil {
 		metrics.GlobalSimulate.SanitizeFailures.Inc()
-		return SimulateTransactionResp{}, errInvalidSanitizedTransaction
+		return SimulateTransactionResp{}, nil, errInvalidSanitizedTransaction
 	}
 
 	// Cap uses post-ALT-resolve key count; pre-resolve would reject valid
 	// requests for versioned txs.
 	if conf.accounts != nil && len(conf.accounts.addresses) > len(tx.Message.AccountKeys) {
-		return SimulateTransactionResp{}, &InvalidParamsError{
+		return SimulateTransactionResp{}, nil, &InvalidParamsError{
 			Message: fmt.Sprintf("Too many accounts provided; max %d", len(tx.Message.AccountKeys)),
 		}
 	}
@@ -298,7 +333,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	if conf.sigVerify {
 		err = txverify.VerifyTransaction(tx)
 		if err != nil {
-			return earlyFailResponse("SignatureFailure", replacementBlockhash, conf, tx, slotCtx.Slot), nil
+			return earlyFailResponse("SignatureFailure", replacementBlockhash, conf, tx, slotCtx.Slot), nil, nil
 		}
 	}
 
@@ -321,6 +356,18 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 	if postBalances == nil {
 		postBalances = nonExecutedSimulationPostBalances(output, preBalances)
 	}
+
+	// A transaction that fails after its fee is charged still leaves its fee
+	// payer poorer. (A nonce it advanced is not carried.)
+	defer func() {
+		if responseErr != nil || response.Value.Err == nil || response.Value.Fee == nil || len(preAccountSnapshots) == 0 || preAccountSnapshots[0] == nil || len(postBalances) == 0 {
+			return
+		}
+		payer := preAccountSnapshots[0].Clone()
+		payer.Key = tx.Message.AccountKeys[0]
+		payer.Lamports = postBalances[0]
+		left = []*accounts.Account{payer}
+	}()
 
 	// Default to empty slice so JSON marshals "logs":[] not null when the
 	// simulator ran.
@@ -409,7 +456,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		default:
 			metrics.GlobalSimulate.Errors.Inc()
 		}
-		return resp, nil
+		return resp, nil, nil
 	}
 
 	if output.ProcessingResult.ProcessedTransaction == nil {
@@ -419,7 +466,7 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 			nullAccounts := make([]*AccountInfoPayload, len(conf.accounts.addresses))
 			resp.Value.Accounts = &nullAccounts
 		}
-		return resp, nil
+		return resp, nil, nil
 	}
 
 	processedTx := output.ProcessingResult.ProcessedTransaction
@@ -470,7 +517,18 @@ func (rpcServer *RpcServer) SimulateTransaction(ctx context.Context, p jsonrpc.R
 		}
 	}
 
-	return resp, nil
+	if resp.Value.Err == nil {
+		// What a later transaction of the same request starts from.
+		for _, acct := range postExecAccounts(output.ExecCtx) {
+			if acct == nil {
+				continue
+			}
+			if writable, err := tx.IsWritable(solana.PublicKey(acct.Key)); err == nil && writable {
+				left = append(left, acct.Clone())
+			}
+		}
+	}
+	return resp, left, nil
 }
 
 func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, error) {
@@ -494,6 +552,7 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 			Encoding  string   `json:"encoding"`
 		} `json:"accounts"`
 		Slot             *uint64 `json:"slot"`
+		ContinueOnError  *bool   `json:"continueOnError"`
 		FrozenClock      *bool   `json:"frozenClock"`
 		AccountOverrides map[string]struct {
 			Lamports   *uint64 `json:"lamports"`
@@ -531,6 +590,7 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 			encoding:  options.Accounts.Encoding,
 		}
 	}
+	conf.continueOnError = options.ContinueOnError != nil && *options.ContinueOnError
 	if options.Slot == nil {
 		if len(options.AccountOverrides) > 0 {
 			return conf, &InvalidParamsError{Message: "accountOverrides needs slot"}

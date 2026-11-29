@@ -233,6 +233,9 @@ type accountOverride struct {
 	hasData    bool
 	owner      *solana.PublicKey
 	executable *bool
+	// whole marks an account carried from an earlier transaction of the
+	// same request: every field is set and nothing of the bank's is kept.
+	whole bool
 }
 
 func (server *RpcServer) pastBank(ctx context.Context, slot uint64) (*replay.HistoryBank, error) {
@@ -301,6 +304,14 @@ func (view *simulationAccounts) override(key solana.PublicKey, overrides map[sol
 		return
 	}
 	acct := view.accounts[key]
+	if change.whole {
+		// The account as an earlier transaction left it, not a change to
+		// what the bank holds; its bytes replace the ones captured.
+		if acct != nil {
+			view.remaining += uint64(len(acct.Data))
+		}
+		acct = nil
+	}
 	if acct == nil {
 		acct = &accounts.Account{Key: key, Owner: addresses.SystemProgramAddr, RentEpoch: math.MaxUint64}
 	} else {
@@ -339,7 +350,7 @@ func (view *simulationAccounts) override(key solana.PublicKey, overrides map[sol
 // capture so execution never reads live state. A fork switch or fold that
 // overlaps the capture invalidates the read and bankview.Publisher.Do runs
 // the capture again.
-func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseKeys []solana.PublicKey, captureExecution bool, past *simulatePast) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
+func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Transaction, commitment string, minimum *uint64, responseKeys []solana.PublicKey, captureExecution bool, past *simulatePast, carried ...map[solana.PublicKey]accountOverride) (*sealevel.SlotCtx, *solana.Transaction, *simulationAccounts, *replay.ChainTipSnapshot, *replay.TransactionError, error) {
 	if server.acctsDb == nil {
 		return nil, nil, nil, nil, nil, fmt.Errorf("node has no simulation accounts database")
 	}
@@ -361,6 +372,24 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 		bank     *replay.ChainTipSnapshot
 		txErr    *replay.TransactionError
 	)
+	// Accounts an earlier transaction of the same request left behind replace
+	// what the bank holds, and win over the request's own overrides: the
+	// earlier transaction already ran on those.
+	var replaced map[solana.PublicKey]accountOverride
+	if past != nil {
+		replaced = past.overrides
+	}
+	if len(carried) > 0 && len(carried[0]) > 0 {
+		replaced = make(map[solana.PublicKey]accountOverride, len(carried[0]))
+		if past != nil {
+			for key, change := range past.overrides {
+				replaced[key] = change
+			}
+		}
+		for key, change := range carried[0] {
+			replaced[key] = change
+		}
+	}
 	var err error
 	if past != nil {
 		// A past slot is fixed: no bank view has to stay valid around it.
@@ -370,7 +399,7 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 			if !past.frozenClock && from.Next != nil {
 				bank = from.Next
 			}
-			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, from, tx, responseKeys, captureExecution, past.overrides)
+			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, from, tx, responseKeys, captureExecution, replaced)
 		}
 	} else {
 		err = server.readView(ctx, conf, func(r *bankview.Read) error {
@@ -378,7 +407,7 @@ func (server *RpcServer) prepareSimulation(ctx context.Context, tx *solana.Trans
 			if bank, err = viewExecutionBank(ctx, r); err != nil {
 				return err
 			}
-			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, viewSimulationSource{r: r}, tx, responseKeys, captureExecution, nil)
+			slotCtx, resolved, view, txErr, err = server.captureSimulation(ctx, bank, viewSimulationSource{r: r}, tx, responseKeys, captureExecution, replaced)
 			return err
 		})
 	}

@@ -88,6 +88,7 @@ type rpcMethods interface {
 	MinimumLedgerSlot(context.Context, jsonrpc.RawParams) (uint64, error)
 	SendTransaction(context.Context, jsonrpc.RawParams) (string, error)
 	SimulateTransaction(context.Context, jsonrpc.RawParams) (SimulateTransactionResp, error)
+	SimulateTransactions(context.Context, jsonrpc.RawParams) (SimulateTransactionsResp, error)
 	IsBlockhashValid(context.Context, jsonrpc.RawParams) (IsBlockhashValidResp, error)
 }
 
@@ -225,6 +226,7 @@ var supportedRPCMethods = map[string]struct{}{
 	"minimumLedgerSlot":                 {},
 	"sendTransaction":                   {},
 	"simulateTransaction":               {},
+	"simulateTransactions":              {},
 }
 
 func (rpcServer *RpcServer) EnableBlockHistory(dir string, retentionSlots, rootedSlot uint64) error {
