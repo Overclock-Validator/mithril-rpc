@@ -1142,8 +1142,9 @@ func SystemProgramExecute(execCtx *ExecutionCtx) error {
 	return err
 }
 
-// base, when given, is the base key the address was derived from with a
-// seed; it only appears in log lines.
+// base, when given, is the base key the account's address was derived from
+// with a seed; it only appears in log lines. toAddr is then that base too, as
+// the key that must sign.
 func SystemProgramCreateAccount(execCtx *ExecutionCtx, toAddr solana.PublicKey, lamports uint64, space uint64, owner solana.PublicKey, signers []solana.PublicKey, base ...solana.PublicKey) error {
 	txCtx := execCtx.TransactionContext
 	instrCtx, err := txCtx.CurrentInstructionCtx()
@@ -1159,7 +1160,7 @@ func SystemProgramCreateAccount(execCtx *ExecutionCtx, toAddr solana.PublicKey, 
 
 	if toAcct.Lamports() > 0 {
 		if execCtx.Log != nil && !execCtx.SkipStableLogs {
-			execCtx.logMessage("Create Account: account " + systemAddressDebug(toAddr, base) + " already in use")
+			execCtx.logMessage("Create Account: account " + systemAddressDebug(toAcct.Key(), base) + " already in use")
 		}
 		return SystemProgErrAccountAlreadyInUse
 	}
@@ -1197,7 +1198,7 @@ func SystemProgramAllocate(execCtx *ExecutionCtx, acct *BorrowedAccount, address
 
 	if len(acct.Data()) != 0 || acct.Owner() != a.SystemProgramAddr {
 		if execCtx.Log != nil && !execCtx.SkipStableLogs {
-			execCtx.logMessage("Allocate: account " + systemAddressDebug(address, base) + " already in use")
+			execCtx.logMessage("Allocate: account " + systemAddressDebug(acct.Key(), base) + " already in use")
 		}
 		return SystemProgErrAccountAlreadyInUse
 	}
