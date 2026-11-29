@@ -283,3 +283,54 @@ func TestSetHistoryReconciles(t *testing.T) {
 	_, ok = behind.Through()
 	require.False(t, ok, "history that stops short of the durable store is cleared")
 }
+
+// The first fold of a store that has folded nothing, such as one built from a
+// snapshot, records from the block the fold builds on: nothing before that is
+// known, so reads there are refused rather than answered with the snapshot's
+// accounts.
+func TestFirstFoldAfterSnapshotStartsAtItsParent(t *testing.T) {
+	k := solana.PublicKey{4}
+	fold := func(t *testing.T, bank *history.BankData) *history.Store {
+		db, _ := newFoldTestDb(t)
+		t.Cleanup(db.CloseDb)
+		hs, err := history.Open(t.TempDir(), history.Options{})
+		require.NoError(t, err)
+		require.NoError(t, db.SetHistory(hs))
+		if bank != nil {
+			db.StageHistoryBank(bank)
+		}
+		_, err = db.CommitBatch([]accounts.SlotDelta{{Slot: 1003, Delta: []*accounts.Account{{Key: k, Lamports: 9}}}, {Slot: 1005, Delta: []*accounts.Account{{Key: k, Lamports: 11}}}}, 1005, nil, nil)
+		require.NoError(t, err)
+		return hs
+	}
+
+	// With the bank context staged: the block before the fold is the base.
+	hs := fold(t, &history.BankData{
+		Slots: []history.SlotBank{{Slot: 1003, BlockHeight: 3}, {Slot: 1005, BlockHeight: 4}},
+		Top:   &history.ChunkBank{Slot: 1005},
+		Base:  &history.BaseBank{Slot: history.SlotBank{Slot: 1000}, Chunk: history.ChunkBank{Slot: 1000}},
+	})
+	from, through, ok := hs.Range()
+	require.True(t, ok)
+	require.EqualValues(t, 1001, from)
+	require.EqualValues(t, 1005, through)
+	for _, slot := range []uint64{1, 999} {
+		_, _, err := hs.AccountAt([32]byte(k), slot)
+		require.ErrorIs(t, err, history.ErrBeforeHistory, "slot %d", slot)
+	}
+	v, _, err := hs.AccountAt([32]byte(k), 1004)
+	require.NoError(t, err)
+	require.EqualValues(t, 9, v.Lamports)
+	// The fold's bank records are kept and link to the base.
+	r, err := hs.BankAt(1003)
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, r.Parent)
+
+	// Without it: the fold's first block.
+	hs = fold(t, nil)
+	from, _, ok = hs.Range()
+	require.True(t, ok)
+	require.EqualValues(t, 1003, from)
+	_, _, err = hs.AccountAt([32]byte(k), 1)
+	require.ErrorIs(t, err, history.ErrBeforeHistory)
+}
