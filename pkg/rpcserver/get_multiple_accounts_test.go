@@ -161,6 +161,15 @@ func TestGetMultipleAccountsEncodingsAndExactConfig(t *testing.T) {
 			require.Equal(t, acct.Data[1:], decoded)
 		})
 	}
+	// Empty data is still a whole zstd frame: Solana clients fail on no bytes.
+	frame := accountDataZstd.EncodeAll(nil, nil)
+	require.NotEmpty(t, frame)
+	reader, err := zstd.NewReader(nil)
+	require.NoError(t, err)
+	defer reader.Close()
+	decoded, err := reader.DecodeAll(frame, nil)
+	require.NoError(t, err)
+	require.Empty(t, decoded)
 	for _, method := range []string{"getMultipleAccounts", "getAccountInfo"} {
 		key := fmt.Sprintf(`%q`, acct.Key)
 		if method == "getMultipleAccounts" {

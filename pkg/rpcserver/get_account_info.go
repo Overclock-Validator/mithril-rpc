@@ -333,7 +333,9 @@ func parseGetAccountInfoConfMap(params []interface{}) (*GetAccountInfoConfig, er
 // pure-Go zstd the rest of the node uses, at its default level. One encoder
 // serves every request; EncodeAll may be called concurrently.
 var accountDataZstd = func() *zstd.Encoder {
-	encoder, err := zstd.NewWriter(nil)
+	// Empty data needs a whole frame: the encoder leaves it out by default, and
+	// Solana clients decode what they get and fail on no bytes at all.
+	encoder, err := zstd.NewWriter(nil, zstd.WithZeroFrames(true))
 	if err != nil {
 		panic(fmt.Sprintf("zstd encoder: %v", err)) // only for invalid options
 	}
