@@ -46,6 +46,9 @@ func (rpcServer *RpcServer) GetBalance(ctx context.Context, p jsonrpc.RawParams)
 	if err != nil {
 		return GetBalanceResp{}, err
 	}
+	if err := pinAccountConfig(ctx, conf); err != nil {
+		return GetBalanceResp{}, err
+	}
 	if conf.AtSlot != nil {
 		accts, err := rpcServer.accountsAtSlot(ctx, []solana.PublicKey{pk}, *conf.AtSlot, bankview.NoDataLimit)
 		if err != nil {

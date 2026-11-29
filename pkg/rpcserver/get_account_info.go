@@ -80,6 +80,9 @@ func (rpcServer *RpcServer) GetAccountInfo(ctx context.Context, p jsonrpc.RawPar
 	if err != nil {
 		return GetAccountInfoResp{}, &InvalidParamsError{Message: err.Error()}
 	}
+	if err := pinAccountConfig(ctx, conf); err != nil {
+		return GetAccountInfoResp{}, err
+	}
 	if conf.AtSlot != nil {
 		accts, err := rpcServer.accountsAtSlot(ctx, []solana.PublicKey{pk}, *conf.AtSlot, bankview.NoDataLimit)
 		if err != nil {
@@ -108,7 +111,7 @@ func (rpcServer *RpcServer) GetAccountInfo(ctx context.Context, p jsonrpc.RawPar
 }
 
 func accountContext(slot uint64) GetAccountInfoRespContext {
-	return GetAccountInfoRespContext{ApiVersion: "mithril 0.1", Slot: slot}
+	return GetAccountInfoRespContext{ApiVersion: apiVersion(), Slot: slot}
 }
 
 // accountReadConfig selects the bank an account method's parsed config asks

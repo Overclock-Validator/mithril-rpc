@@ -52,6 +52,9 @@ func (rpcServer *RpcServer) GetMultipleAccounts(ctx context.Context, p jsonrpc.R
 	if err != nil {
 		return GetMultipleAccountsResp{}, err
 	}
+	if err := pinAccountConfig(ctx, conf); err != nil {
+		return GetMultipleAccountsResp{}, err
+	}
 	if err := acquireQueryResponse(ctx); err != nil {
 		return GetMultipleAccountsResp{}, err
 	}

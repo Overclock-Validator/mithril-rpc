@@ -8,12 +8,13 @@ import (
 )
 
 type GetEpochInfoResp struct {
-	AbsoluteSlot     uint64 `json:"absoluteSlot"`
-	BlockHeight      uint64 `json:"blockHeight"`
-	Epoch            uint64 `json:"epoch"`
-	SlotIndex        uint64 `json:"slotIndex"`
-	SlotsInEpoch     uint64 `json:"slotsInEpoch"`
-	TransactionCount uint64 `json:"transactionCount"`
+	AbsoluteSlot uint64 `json:"absoluteSlot"`
+	BlockHeight  uint64 `json:"blockHeight"`
+	Epoch        uint64 `json:"epoch"`
+	SlotIndex    uint64 `json:"slotIndex"`
+	SlotsInEpoch uint64 `json:"slotsInEpoch"`
+	// TransactionCount is null as of a past slot, where it is not recorded.
+	TransactionCount *uint64 `json:"transactionCount"`
 }
 
 func (rpcServer *RpcServer) GetEpochInfo(ctx context.Context, p jsonrpc.RawParams) (GetEpochInfoResp, error) {
@@ -24,19 +25,29 @@ func (rpcServer *RpcServer) GetEpochInfo(ctx context.Context, p jsonrpc.RawParam
 	if rpcServer.epochSchedule == nil {
 		return GetEpochInfoResp{}, fmt.Errorf("node has no epoch schedule available")
 	}
+	if bank, err := rpcServer.pinnedBank(ctx, conf); err != nil {
+		return GetEpochInfoResp{}, err
+	} else if bank != nil {
+		return rpcServer.epochInfoAt(bank.Slot, bank.BlockHeight, nil), nil
+	}
 	// One view carries slot, block height and transaction count of the same
 	// completed bank; replay updates the process globals at different points.
 	view, err := rpcServer.currentView(ctx, conf)
 	if err != nil {
 		return GetEpochInfoResp{}, err
 	}
-	epoch, slotIndex := rpcServer.epochSchedule.GetEpochAndSlotIndex(view.Slot)
+	count := view.TransactionCount
+	return rpcServer.epochInfoAt(view.Slot, view.BlockHeight, &count), nil
+}
+
+func (rpcServer *RpcServer) epochInfoAt(slot, blockHeight uint64, transactionCount *uint64) GetEpochInfoResp {
+	epoch, slotIndex := rpcServer.epochSchedule.GetEpochAndSlotIndex(slot)
 	return GetEpochInfoResp{
-		AbsoluteSlot:     view.Slot,
-		BlockHeight:      view.BlockHeight,
+		AbsoluteSlot:     slot,
+		BlockHeight:      blockHeight,
 		Epoch:            epoch,
 		SlotIndex:        slotIndex,
 		SlotsInEpoch:     rpcServer.epochSchedule.SlotsInEpoch(epoch),
-		TransactionCount: view.TransactionCount,
-	}, nil
+		TransactionCount: transactionCount,
+	}
 }

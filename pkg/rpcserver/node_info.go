@@ -12,6 +12,10 @@ import (
 // healthCheckSlotDistance is the default Solana RPC health-check distance.
 const healthCheckSlotDistance = 128
 
+// apiVersion is the version a response's context names. Solana's Rust client
+// refuses a response whose apiVersion is not a semantic version.
+func apiVersion() string { return version.Semver() }
+
 type GetVersionResp struct {
 	SolanaCore string  `json:"solana-core"`
 	FeatureSet *uint32 `json:"feature-set"`
