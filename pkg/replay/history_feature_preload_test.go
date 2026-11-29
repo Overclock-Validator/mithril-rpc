@@ -5,31 +5,42 @@ import (
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/addresses"
+	"github.com/Overclock-Validator/mithril/pkg/features"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
 )
 
-// The feature accounts read once per epoch stay preloaded only where they can
-// no longer change: an activated feature. A pending or absent gate can change
-// within the epoch, so a replay must read it as of its own slot.
+// Of the feature accounts read once per epoch, only the activated ones are
+// kept to preload and to build the feature set: they can no longer change. A
+// pending or absent gate can change within the epoch, so a replay must read
+// it as of its own slot; an account at a gate's address that is not a
+// feature account is not one.
 func TestFeaturePreloadKeepsOnlyActivatedFeatures(t *testing.T) {
-	active, pending, absent, foreign, other := solana.PublicKey{1}, solana.PublicKey{2}, solana.PublicKey{3}, solana.PublicKey{4}, solana.PublicKey{5}
+	gates := []features.FeatureGate{
+		{Name: "active", Address: solana.PublicKey{1}},
+		{Name: "pending", Address: solana.PublicKey{2}},
+		{Name: "absent", Address: solana.PublicKey{3}},
+		{Name: "foreign", Address: solana.PublicKey{4}},
+		{Name: "empty", Address: solana.PublicKey{5}},
+	}
 	activated := append([]byte{1}, 9, 0, 0, 0, 0, 0, 0, 0) // Some(slot 9)
-	keys := []solana.PublicKey{active, pending, absent, foreign}
 	loaded := []*accounts.Account{
-		{Key: active, Owner: addresses.FeatureAddr, Lamports: 1, Data: activated},
-		{Key: pending, Owner: addresses.FeatureAddr, Lamports: 1, Data: []byte{0, 0, 0, 0, 0, 0, 0, 0, 0}},
+		{Key: gates[0].Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: activated},
+		{Key: gates[1].Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: []byte{0, 0, 0, 0, 0, 0, 0, 0, 0}},
 		nil,
-		{Key: foreign, Owner: addresses.SystemProgramAddr, Lamports: 1, Data: activated},
+		{Key: gates[3].Address, Owner: addresses.SystemProgramAddr, Lamports: 1, Data: activated},
+		{Key: gates[4].Address, Owner: addresses.FeatureAddr, Lamports: 0, Data: activated},
 	}
-	tail := &checkpointTail{preloaded: map[solana.PublicKey]*accounts.Account{other: {Key: other, Lamports: 7}}}
-	tail.preload(keys, loaded)
-	require.Len(t, tail.preloaded, 5)
+	kept, err := settledFeatures(gates, loaded)
+	require.NoError(t, err)
+	require.Equal(t, []solana.PublicKey{gates[0].Address}, kept.settledKeys)
+	require.Equal(t, []*accounts.Account{loaded[0]}, kept.settledAccts)
+	require.Len(t, kept.activated, 1)
+	require.Equal(t, "active", kept.activated[0].gate.Name)
+	require.EqualValues(t, 9, kept.activated[0].activatedAt)
 
-	tail.forgetUnsettledFeatures(keys, loaded)
-	require.Contains(t, tail.preloaded, active)
-	require.Contains(t, tail.preloaded, other, "accounts that are not feature gates are left alone")
-	for _, key := range []solana.PublicKey{pending, absent, foreign} {
-		require.NotContains(t, tail.preloaded, key)
-	}
+	// A feature account that does not decode is an error, not a skipped gate.
+	loaded[1] = &accounts.Account{Key: gates[1].Address, Owner: addresses.FeatureAddr, Lamports: 1, Data: []byte{1, 2}}
+	_, err = settledFeatures(gates, loaded)
+	require.Error(t, err)
 }

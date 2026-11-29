@@ -183,13 +183,10 @@ func (q *CheckpointQuerier) ReplayBlockTransaction(ctx context.Context, slot uin
 		return nil, err
 	}
 	start := time.Now()
-	q.turnOnce.Do(func() { q.turn = make(chan struct{}, 1) })
-	select {
-	case q.turn <- struct{}{}:
-		defer func() { <-q.turn }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := q.takeTurn(ctx); err != nil {
+		return nil, err
 	}
+	defer q.endTurn()
 	queued := time.Since(start)
 	if store := q.DB.History(); store != nil && storedHints.store.Load() != store {
 		UseStoredReplayHints(store)

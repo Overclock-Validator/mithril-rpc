@@ -2760,7 +2760,7 @@ postBootstrap:
 			// simulation on a past slot need no hints. A whole-block
 			// query (getBlock with transactions or rewards) may use more
 			// threads when rpc.block_replay_workers says so.
-			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1, BlockWorkers: min(max(config.GetInt("rpc.block_replay_workers"), 1), 64), NoHints: !replay.ReplayHintsEnabled()})
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1, BlockWorkers: min(max(config.GetInt("rpc.block_replay_workers"), 1), 64), ConcurrentReplays: min(max(config.GetInt("rpc.concurrent_replays"), 1), 64), NoHints: !replay.ReplayHintsEnabled()})
 		}
 		if historySession != nil {
 			historySession.SetWatch(rpcWatch)

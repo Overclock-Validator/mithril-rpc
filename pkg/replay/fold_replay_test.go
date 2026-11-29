@@ -94,12 +94,25 @@ func TestKeptFoldsBuildOnceAndForgetTheOldest(t *testing.T) {
 // context.
 func TestCheckpointQueriesRunOneAtATime(t *testing.T) {
 	q := &CheckpointQuerier{DB: &accountsdb.AccountsDb{}, Persisted: &state.MithrilState{}, ShredDir: "x", Workers: 1}
-	q.turnOnce.Do(func() { q.turn = make(chan struct{}, 1) })
-	q.turn <- struct{}{} // a query is running
+	require.NoError(t, q.takeTurn(t.Context())) // a query is running
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	_, err := q.ReplayTransaction(ctx, 1, solana.Signature{1})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Len(t, q.turn, 1, "the running query still holds the turn")
+}
+
+// With ConcurrentReplays above one, that many queries hold a turn together
+// and the next one waits.
+func TestCheckpointQueriesRunSideBySideWhenAllowed(t *testing.T) {
+	q := &CheckpointQuerier{ConcurrentReplays: 3}
+	for range 3 {
+		require.NoError(t, q.takeTurn(t.Context()))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, q.takeTurn(ctx), context.DeadlineExceeded)
+	q.endTurn()
+	require.NoError(t, q.takeTurn(t.Context()), "a finished query frees a turn")
 }

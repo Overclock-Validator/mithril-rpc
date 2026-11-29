@@ -683,6 +683,15 @@ name = "mithril"
     # Other queries always use one thread.
     # block_replay_workers = 0
 
+    # How many queries that execute may run side by side: getTransaction,
+    # getBlock with transactions or rewards, and the block inspection
+    # methods. The default (0) is 1: such queries take turns, and a burst of
+    # them waits in line. Each further one answers a burst sooner and can
+    # take as many cores again from the node's own replay while it runs (one
+    # per transaction query, block_replay_workers per whole block). Reads,
+    # simulations, block times and headers do not take a turn.
+    # concurrent_replays = 0
+
 # ============================================================================
 # [tuning] - Performance Tuning & Profiling
 # ============================================================================
