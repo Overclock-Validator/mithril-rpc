@@ -1327,6 +1327,9 @@ func transferInternal(execCtx *ExecutionCtx, fromAcctIdx uint64, toAcctIdx uint6
 	defer from.Drop()
 
 	if len(from.Data()) != 0 {
+		if execCtx.Log != nil && !execCtx.SkipStableLogs {
+			execCtx.logMessage("Transfer: `from` must not carry data")
+		}
 		return InstrErrInvalidArgument
 	}
 

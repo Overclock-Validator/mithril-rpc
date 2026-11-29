@@ -658,6 +658,18 @@ name = "mithril"
     # account_history_dir = "<accounts>/rpc-account-history"
     # account_history_segments = 48
 
+    # With account history, the node also records for each block what every
+    # transaction did (failed or not, compute used, accounts changed): about
+    # 3.7 KB a block, some 0.8 GB a day, stored with the history. A query
+    # about one past transaction then runs only the transactions it depends
+    # on (a few milliseconds) and a status lookup runs nothing. Without them
+    # such a query executes a whole block, or for an older block a whole
+    # fold, which takes seconds. On by default when account_history is on;
+    # false turns it off. Blocks recorded while it was off keep the slow
+    # path: hints are not added later. The environment variable
+    # MITHRIL_REPLAY_HINTS (0 or 1) overrides this setting.
+    # replay_hints = true
+
     # The most account data, in MiB, one getMultipleAccounts call may read.
     # A call can name 100 accounts of up to 10 MiB each, so a limit keeps one
     # request from reading a gigabyte. The default (0) is 64, which fits

@@ -256,8 +256,19 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 		if block, err = rpcServer.unfoldedBlockHeader(ctx, slot); err != nil {
 			return GetBlockResp{}, err
 		}
-	} else if err := acquireHistoryResponse(ctx); err != nil {
-		return GetBlockResp{}, err
+	} else {
+		if err := acquireHistoryResponse(ctx); err != nil {
+			return GetBlockResp{}, err
+		}
+		// A finalized block not folded yet: its signatures from the shreds
+		// the node still holds, or the whole block executed again on the
+		// bank the views retain.
+		if block, err = rpcServer.tailReplayedBlock(ctx, slot, config.details == "full" || config.rewards); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return GetBlockResp{}, ctxErr
+			}
+			return GetBlockResp{}, replayUnavailable(err)
+		}
 	}
 	if block == nil {
 		// Rewards and results come only from executing the block.
@@ -306,10 +317,11 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 			if err != nil {
 				return GetBlockResp{}, err
 			}
-			// A replay has the logs the stored record form leaves out.
-			if i < len(block.Logs) && block.Logs[i] != nil {
-				response.Transactions[i].Meta.LogMessages = block.Logs[i]
+			var logs []string
+			if i < len(block.Logs) {
+				logs = block.Logs[i]
 			}
+			finishReplayedTransaction(&response.Transactions[i], logs)
 		}
 	}
 	return response, nil

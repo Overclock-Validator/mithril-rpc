@@ -10,6 +10,7 @@ package bankview
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -101,6 +102,26 @@ type View struct {
 	LatestEvictedBlockhash solana.Hash
 	EpochStakes            map[solana.PublicKey]uint64
 	TotalEpochStake        uint64
+
+	// What a query needs to execute the block after this bank, or this
+	// bank's own block, again while it is not folded yet. Replayable is set
+	// on banks replay published with these filled in. NumSignatures is the
+	// number of signatures this bank's block processed. SignaturePrefixes
+	// holds, per transaction of the block in order, the first eight bytes of
+	// its first signature as a big-endian number (zero for none); nil when
+	// the node does not keep them. The slice is never changed.
+	Replayable        bool
+	NumSignatures     uint64
+	SignaturePrefixes []uint64
+}
+
+// SignaturePrefix is the number a signature is listed under in
+// View.SignaturePrefixes.
+func SignaturePrefix(signature []byte) uint64 {
+	if len(signature) < 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(signature[:8])
 }
 
 // Accounts is the account state behind every view: the unrooted working set
@@ -443,6 +464,29 @@ func (r *Read) ViewAtSlot(slot uint64) (view, next *View, ok bool) {
 	return r.recent[i], next, true
 }
 
+// TailWithSignature calls fn for each retained bank after DurableSlot, up to
+// the view's own slot, whose block lists a transaction under the prefix of
+// signature, newest first, until fn returns false. position is the
+// transaction's place in the block. Another signature can share the prefix:
+// the caller confirms against the block.
+func (r *Read) TailWithSignature(signature []byte, fn func(view *View, position int) bool) {
+	prefix := SignaturePrefix(signature)
+	for i := len(r.recent) - 1; i >= 0; i-- {
+		view := r.recent[i]
+		if view.Slot > r.View.Slot {
+			continue
+		}
+		if view.Slot <= r.durable {
+			return
+		}
+		for position, listed := range view.SignaturePrefixes {
+			if listed == prefix && !fn(view, position) {
+				return
+			}
+		}
+	}
+}
+
 // Account returns the account as of the view's slot, or nil if it does not
 // exist there. Zero-lamport accounts are reported as missing.
 func (r *Read) Account(pubkey solana.PublicKey) (*accounts.Account, error) {
@@ -570,6 +614,13 @@ func (p *Publisher) begin(level Level) (r *Read, ok bool, err error) {
 	}
 	return &Read{View: view, Level: served, accounts: snap.accounts, gen: gen, epoch: epoch, durable: through, recent: snap.recent}, true, nil
 }
+
+// Valid reports whether the state this read started on is still the node's:
+// no fork switch and no fold since. Everything read before a call that
+// returns true came from that one state. Do checks it after fn returns; a
+// caller that executes on what it reads checks it after each read, so it
+// never runs on accounts from two different states.
+func (r *Read) Valid() bool { return r.valid() }
 
 func (r *Read) valid() bool {
 	if r.accounts.Generation() != r.gen {

@@ -45,6 +45,26 @@ func (f fakeTransactionReplayer) BlockHeader(context.Context, uint64) (*replay.B
 	return nil, replay.ErrSlotNotCheckpointed
 }
 
+func (f fakeTransactionReplayer) AcquireTurn(context.Context) (func(), error) {
+	return func() {}, nil
+}
+
+func (f fakeTransactionReplayer) ReplayTailBlock(context.Context, *replay.TailBlock) (*replay.BlockReplay, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
+func (f fakeTransactionReplayer) TailBlockSignatures(*replay.TailBlock) ([]solana.Signature, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
+func (f fakeTransactionReplayer) ReplayTailTransaction(context.Context, *replay.TailBlock, solana.Signature) (*replay.TransactionReplay, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
+func (f fakeTransactionReplayer) TailStatus(context.Context, *replay.TailBlock, solana.Signature) (*replay.TransactionStatus, error) {
+	return nil, replay.ErrTailBlockNotHeld
+}
+
 func (f fakeTransactionReplayer) BlockHeaderOnly(context.Context, uint64) (*replay.BlockReplay, error) {
 	return nil, replay.ErrSlotNotCheckpointed
 }
@@ -81,7 +101,7 @@ func TestGetTransactionAnswersByReplay(t *testing.T) {
 	want, err := encodeHistoryTransaction(record, "json", nil)
 	require.NoError(t, err)
 	// The stored record form has no logs; a replay supplies them.
-	want.Meta.LogMessages = []string{"Program log: replayed"}
+	finishReplayedTransaction(&want, []string{"Program log: replayed"})
 	wantMeta, err := json.Marshal(want.Meta)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantMeta), string(result["meta"]))
@@ -233,7 +253,7 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 	require.Len(t, transactions, 1)
 	want, err := encodeHistoryTransaction(record, "json", nil)
 	require.NoError(t, err)
-	want.Meta.LogMessages = []string{"Program log: replayed block"}
+	finishReplayedTransaction(&want, []string{"Program log: replayed block"})
 	wantMeta, err := json.Marshal(want.Meta)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantMeta), string(transactions[0]["meta"]))

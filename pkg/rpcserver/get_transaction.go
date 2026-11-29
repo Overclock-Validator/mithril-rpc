@@ -82,6 +82,15 @@ type TransactionReplayer interface {
 	// BlockDependencies lists a folded block's transactions and what each
 	// changed, without executing; ReplayBlockTransaction executes one of them
 	// with the earlier ones it depends on.
+	// The same answers for a finalized block that is not folded yet, which
+	// the bank views describe (unfolded_history.go).
+	// AcquireTurn waits for an execution turn; ReplayTailBlock and
+	// ReplayTailTransaction are called with one held.
+	AcquireTurn(ctx context.Context) (release func(), err error)
+	ReplayTailBlock(ctx context.Context, block *replay.TailBlock) (*replay.BlockReplay, error)
+	TailBlockSignatures(block *replay.TailBlock) ([]solana.Signature, error)
+	ReplayTailTransaction(ctx context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionReplay, error)
+	TailStatus(ctx context.Context, block *replay.TailBlock, signature solana.Signature) (*replay.TransactionStatus, error)
 	BlockDependencies(ctx context.Context, slot uint64) (*replay.BlockDependencies, error)
 	ReplayBlockTransaction(ctx context.Context, slot uint64, index int, maxData int) (*replay.TransactionReplay, error)
 }
@@ -110,7 +119,13 @@ const (
 )
 
 func (server *RpcServer) replayedTransaction(ctx context.Context, signature solana.Signature, config blockHistoryConfig) (*GetTransactionResp, error) {
-	result, err := server.transactionReplayer.FindTransaction(ctx, signature)
+	// The unfolded tail first, then account history: a block that is folded
+	// between the two lookups is then found by the second. The other order
+	// could miss it in both.
+	result, err := server.tailTransaction(ctx, signature)
+	if err == nil && result == nil {
+		result, err = server.transactionReplayer.FindTransaction(ctx, signature)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -129,10 +144,7 @@ func (server *RpcServer) replayedTransaction(ctx context.Context, signature sola
 	if err != nil {
 		return nil, err
 	}
-	// A replay has the logs the stored record form leaves out.
-	if result.LogMessages != nil {
-		transaction.Meta.LogMessages = result.LogMessages
-	}
+	finishReplayedTransaction(&transaction, result.LogMessages)
 	return &GetTransactionResp{historyTransactionResponse: transaction, Slot: result.Slot, BlockTime: result.BlockTime}, nil
 }
 
@@ -311,4 +323,26 @@ func (*transactionHistoryNotAvailableError) FromJSONRPCError(rpcErr jsonrpc.JSON
 		return fmt.Errorf("unexpected code %d for unavailable transaction history", rpcErr.Code)
 	}
 	return nil
+}
+
+// finishReplayedTransaction completes the response form of a transaction
+// that was executed again, where it differs from a stored record's: the
+// replay has the logs the record leaves out; a transaction carries no
+// rewards of its own, which ledger answers give as an empty list; and a
+// token balance of zero has a null uiAmount there, since the ledger's stored
+// form does not tell a zero from an absent one.
+func finishReplayedTransaction(transaction *historyTransactionResponse, logs []string) {
+	if logs != nil {
+		transaction.Meta.LogMessages = logs
+	}
+	if transaction.Meta.Rewards == nil {
+		transaction.Meta.Rewards = []json.RawMessage{}
+	}
+	for _, balances := range [][]TokenBalancePayload{transaction.Meta.PreTokenBalances, transaction.Meta.PostTokenBalances} {
+		for i := range balances {
+			if amount := balances[i].UiTokenAmount.UiAmount; amount != nil && *amount == 0 {
+				balances[i].UiTokenAmount.UiAmount = nil
+			}
+		}
+	}
 }

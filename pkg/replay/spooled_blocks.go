@@ -62,8 +62,11 @@ func DecodeSpooledBlocksAhead(ctx context.Context, dir string, slots []uint64, a
 // just passed moves from its spool to its kept blocks, so the spool is read
 // first and a file missing there is looked for in the others. The error for a
 // slot none of them holds is the first directory's.
+//
+// The node may be appending to the file, so a partly written last record is
+// left out. Decoding needs a whole block, so it refuses one that mattered.
 func ReadSpooledSlot(slot uint64, dir string, more ...string) ([][]byte, error) {
-	packets, err := turbine.ReadSpoolFile(filepath.Join(dir, turbine.SpoolFileName(slot)))
+	packets, _, err := turbine.ReadSpoolFileIntact(filepath.Join(dir, turbine.SpoolFileName(slot)))
 	if err == nil || !errors.Is(err, fs.ErrNotExist) {
 		return packets, err
 	}
@@ -71,7 +74,7 @@ func ReadSpooledSlot(slot uint64, dir string, more ...string) ([][]byte, error) 
 		if other == "" {
 			continue
 		}
-		kept, kerr := turbine.ReadSpoolFile(filepath.Join(other, turbine.SpoolFileName(slot)))
+		kept, _, kerr := turbine.ReadSpoolFileIntact(filepath.Join(other, turbine.SpoolFileName(slot)))
 		if kerr == nil || !errors.Is(kerr, fs.ErrNotExist) {
 			return kept, kerr
 		}

@@ -213,6 +213,11 @@ func (s *ShredSpool) MarkComplete(slot uint64, lastIndex uint32, shreds uint32) 
 	if s.closed || slot < s.floor || shreds == 0 {
 		return
 	}
+	// RPC queries read the slot's file while this spool still holds it open.
+	// Flushed on its own goroutine: the caller is about to deliver the block.
+	if sf := s.open[slot]; sf != nil && sf.w.Buffered() > 0 {
+		go s.flushSlot(slot)
+	}
 	if _, done := s.complete[slot]; done {
 		return
 	}
@@ -220,6 +225,14 @@ func (s *ShredSpool) MarkComplete(slot uint64, lastIndex uint32, shreds uint32) 
 	s.complete[slot] = meta
 	if s.journal != nil && !s.journal.tryComplete(slot, meta) {
 		s.journalOverflow = true
+	}
+}
+
+func (s *ShredSpool) flushSlot(slot uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sf := s.open[slot]; sf != nil {
+		_ = sf.w.Flush()
 	}
 }
 
@@ -333,6 +346,13 @@ func (s *ShredSpool) appendLocked(slot uint64, packet []byte) bool {
 			if !s.haveHighest || slot > s.highestSlot {
 				s.highestSlot, s.haveHighest = slot, true
 			}
+		}
+	}
+	// Records reach the file whole, so a reader of the open file never meets
+	// one the buffer split.
+	if sf.w.Buffered() > 0 && sf.w.Available() < spoolRecordHeaderSize+len(packet) {
+		if err := sf.w.Flush(); err != nil {
+			return false
 		}
 	}
 	var hdr [spoolRecordHeaderSize]byte
