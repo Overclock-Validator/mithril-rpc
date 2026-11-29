@@ -139,6 +139,13 @@ func (rpcServer *RpcServer) pinnedBank(ctx context.Context, conf commitmentConfi
 			if !ok || slot < from || slot > through {
 				return &InvalidParamsError{Message: fmt.Sprintf("slot %d is outside recorded account history (%d to %d)", slot, from, through)}
 			}
+			skipped, err := hs.Skipped(slot)
+			if err != nil {
+				return err
+			}
+			if !skipped {
+				return &InvalidParamsError{Message: fmt.Sprintf("slot %d has no bank record on this node; pin a slot that has one", slot)}
+			}
 			return &InvalidParamsError{Message: fmt.Sprintf("slot %d has no recorded block; pin a slot that has one", slot)}
 		}
 		if err != nil {
