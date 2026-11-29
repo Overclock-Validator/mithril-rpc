@@ -201,7 +201,7 @@ type ReplayHintSink func(slot uint64, blockhash [32]byte, encoded []byte)
 var replayHintSink atomic.Pointer[ReplayHintSink]
 
 // SetReplayHintSink installs the receiver of sealed hints, or removes it with
-// nil. Hints are only recorded when MITHRIL_REPLAY_HINTS=1.
+// nil. Hints are only recorded while replay hints are on (DefaultReplayHints).
 func SetReplayHintSink(sink ReplayHintSink) {
 	if sink == nil {
 		replayHintSink.Store(nil)

@@ -1025,6 +1025,11 @@ func initConfigAndBindFlags(cmd *cobra.Command) error {
 	}
 	rpcWalletIndexDir = getString("rpc-wallet-index-dir", "rpc.wallet_index_dir")
 	rpcAccountHistory = config.GetBool("rpc.account_history")
+	// A node that keeps account history records replay hints with it, which
+	// is what lets a past transaction be answered by running only what it
+	// depends on. rpc.replay_hints = false turns that off; the environment
+	// (MITHRIL_REPLAY_HINTS=0 or 1) decides over both.
+	replay.DefaultReplayHints(rpcAccountHistory && (!config.IsSet("rpc.replay_hints") || config.GetBool("rpc.replay_hints")))
 	rpcAccountHistoryDir = config.GetString("rpc.account_history_dir")
 	rpcAccountHistorySegments = config.GetInt("rpc.account_history_segments")
 	resolvedTxParallelism := txParallelismForMode(consensusMode, txParallelism, txParallelismExplicit, runtime.NumCPU())
@@ -2755,7 +2760,8 @@ postBootstrap:
 			// one thread. It covers folded blocks whose shreds are still in
 			// the spool or among the kept blocks
 			// (storage.block_retention_slots). Without recorded hints
-			// (MITHRIL_REPLAY_HINTS=1) a transaction lookup replays its fold,
+			// (rpc.replay_hints, on by default here, or a block recorded
+			// before they were on) a transaction lookup replays its fold,
 			// which takes seconds; block time, headers, whole blocks and
 			// simulation on a past slot need no hints. A whole-block
 			// query (getBlock with transactions or rewards) may use more

@@ -18,7 +18,7 @@ import (
 // returns a result only for byte-identical input under the same verifier, and
 // that result is what verifying again would return. Only the node's own replay
 // stores entries; a private replay only reads them and verifies in full on a
-// miss. Kept only while replay hints are on (MITHRIL_REPLAY_HINTS=1).
+// miss. Kept only while replay hints are on (DefaultReplayHints).
 const verifiedCertSlots = 512
 
 type verifiedCertKey struct {

@@ -40,11 +40,33 @@ import (
 //
 // On any disagreement the caller replays again without hints.
 //
-// MITHRIL_REPLAY_HINTS=1 turns recording on (experimental).
-var replayHintsEnabled = os.Getenv("MITHRIL_REPLAY_HINTS") == "1"
+// Recording is on for a node that keeps account history, where the hints
+// are stored and used, and off otherwise (DefaultReplayHints). The
+// environment decides when it is set: MITHRIL_REPLAY_HINTS=1 turns
+// recording on, =0 off, whatever the node would choose.
+var (
+	replayHintsEnv     = os.Getenv("MITHRIL_REPLAY_HINTS")
+	replayHintsEnabled = replayHintsEnv == "1"
+)
 
 // ReplayHintsEnabled reports whether this node records replay hints.
 func ReplayHintsEnabled() bool { return replayHintsEnabled }
+
+// DefaultReplayHints sets whether this node records replay hints, unless
+// MITHRIL_REPLAY_HINTS says 0 or 1. Call it before replay starts.
+func DefaultReplayHints(on bool) {
+	replayHintsEnabled = replayHintsChoice(replayHintsEnv, on)
+}
+
+func replayHintsChoice(env string, fallback bool) bool {
+	switch env {
+	case "1":
+		return true
+	case "0":
+		return false
+	}
+	return fallback
+}
 
 // replayHintSlots bounds the hints kept in memory.
 const replayHintSlots = 1024
