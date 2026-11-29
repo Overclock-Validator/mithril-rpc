@@ -629,6 +629,9 @@ func (rpcServer *RpcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	deadline := time.Now().Add(historyResponseTimeout)
 	queryResponse := newResponseOwner(r.Context(), w, rpcServer.queryResponses, deadline)
 	if queryResponse != nil {
+		// Two at a time, since one answer can be tens of MiB, but a call
+		// that finds both taken waits briefly instead of failing at once.
+		queryResponse.wait = queryResponseWait
 		r = r.WithContext(context.WithValue(r.Context(), queryResponseKey{}, queryResponse))
 	}
 	var historyResponse *historyResponseOwner

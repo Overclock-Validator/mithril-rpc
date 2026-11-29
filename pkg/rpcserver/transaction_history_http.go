@@ -12,6 +12,10 @@ import (
 
 const historyResponseTimeout = 30 * time.Second
 
+// queryResponseWait is how long getBlocks, getMultipleAccounts and
+// getSignatureStatuses queue for one of their two response permits.
+const queryResponseWait = 250 * time.Millisecond
+
 type historyResponseKey struct{}
 type queryResponseKey struct{}
 
