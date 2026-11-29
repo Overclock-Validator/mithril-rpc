@@ -22,12 +22,12 @@ type HistoryBank struct {
 	// stakes of the slot.
 	Bank *ChainTipSnapshot
 	// Next is the same bank as a transaction of the following block sees it:
-	// that block's slot, clock and slot hashes, over this slot's accounts
-	// and blockhash queue. A transaction that lands after slot N runs in a
-	// later block, so this is the bank that reproduces what it would have
-	// done; Bank keeps slot N's own clock. NextRecorded is set when the
-	// following block's real clock was read from history, and unset when
-	// only the slot number was advanced. Nil when it could not be built.
+	// that block's slot and slot hashes, with this slot's timestamps,
+	// accounts and blockhash queue. A transaction that lands after slot N
+	// runs in a later block, so this is the bank that reproduces what it
+	// would have done; Bank keeps slot N's own clock. NextRecorded is set
+	// when the following block was found in history, and unset when the slot
+	// was simply advanced by one. Nil when it could not be built.
 	Next         *ChainTipSnapshot
 	NextRecorded bool
 	// Setup is the time rebuilding it took.
@@ -104,10 +104,22 @@ func (q *CheckpointQuerier) BankAt(ctx context.Context, slot uint64) (*HistoryBa
 // nextBlockScan bounds the search for the block after a slot.
 const nextBlockScan = 64
 
-// nextBlockBank returns bank as a transaction of the block after it sees it.
-// The clock and the slot hashes of that block are read from history when the
-// block is folded; otherwise only the clock's slot is advanced. It returns
-// nil across an epoch boundary, where more than the clock changes.
+// nextBlockClock is the Clock a transaction of the block at childSlot sees,
+// given its parent's. A bank starts with its own slot and its parent's
+// timestamps: the block's own time comes from its footer and is written
+// after its transactions have run (updateClockSysvarForMode). childSlot must
+// be in the parent's epoch.
+func nextBlockClock(parent sealevel.SysvarClock, childSlot uint64, schedule *sealevel.SysvarEpochSchedule) sealevel.SysvarClock {
+	parent.Slot = childSlot
+	parent.LeaderScheduleEpoch = schedule.LeaderScheduleEpoch(childSlot)
+	return parent
+}
+
+// nextBlockBank returns bank as a transaction of the block after it sees it:
+// that block's slot with this bank's timestamps (see nextBlockClock), and
+// that block's slot hashes, read from history when the block is folded. The
+// second result says whether the following block was found. It returns nil
+// across an epoch boundary, where more than the clock changes.
 func nextBlockBank(ctx context.Context, source *historyAccounts, at history.SlotBank, bank *ChainTipSnapshot, schedule *sealevel.SysvarEpochSchedule) (*ChainTipSnapshot, bool) {
 	if bank == nil || bank.BankSysvars == nil || schedule == nil {
 		return nil, false
@@ -122,14 +134,13 @@ func nextBlockBank(ctx context.Context, source *historyAccounts, at history.Slot
 		if child.Parent != at.Slot {
 			break
 		}
-		keys := []solana.PublicKey{sealevel.SysvarClockAddr, sealevel.SysvarSlotHashesAddr}
-		found, err := source.at(ctx, s, keys)
-		if err == nil && found[0] != nil && found[1] != nil {
-			for i, acct := range found {
-				owned := acct.Clone()
-				owned.Key = keys[i]
-				updates = append(updates, owned)
-			}
+		// Slot hashes are written when a bank starts, so the following
+		// block's are what its transactions saw.
+		found, err := source.at(ctx, s, []solana.PublicKey{sealevel.SysvarSlotHashesAddr})
+		if err == nil && found[0] != nil {
+			owned := found[0].Clone()
+			owned.Key = sealevel.SysvarSlotHashesAddr
+			updates = append(updates, owned)
 			childSlot, recorded = s, true
 		}
 		break
@@ -137,16 +148,14 @@ func nextBlockBank(ctx context.Context, source *historyAccounts, at history.Slot
 	if schedule.GetEpoch(childSlot) != schedule.GetEpoch(at.Slot) {
 		return nil, false
 	}
-	if !recorded {
-		clock, ok := bank.BankSysvars.Clock()
-		acct, have := bank.BankSysvars.CloneAccount(sealevel.SysvarClockAddr)
-		if !ok || !have {
-			return nil, false
-		}
-		clock.Slot = childSlot
-		acct.Data = clock.MustMarshal()
-		updates = []*accounts.Account{acct}
+	clock, ok := bank.BankSysvars.Clock()
+	clockAccount, have := bank.BankSysvars.CloneAccount(sealevel.SysvarClockAddr)
+	if !ok || !have {
+		return nil, false
 	}
+	clock = nextBlockClock(clock, childSlot, schedule)
+	clockAccount.Data = clock.MustMarshal()
+	updates = append(updates, clockAccount)
 	sysvars, err := bank.BankSysvars.DeriveOwned(childSlot, updates...)
 	if err != nil {
 		return nil, false
