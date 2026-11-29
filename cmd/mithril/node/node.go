@@ -2699,6 +2699,7 @@ postBootstrap:
 			klog.Fatalf("unable to start RPC server: %v", err)
 		}
 		rpcServer.InitTransactionHistory(historyStore)
+		rpcServer.SetMultipleAccountsDataLimit(config.GetInt("rpc.multiple_accounts_max_mib"))
 		if historyStore == nil && rpcAccountHistory && replay.ReplayHintsEnabled() {
 			// No stored transaction history: getTransaction executes the
 			// transaction again on account history, one query at a time on

@@ -90,11 +90,13 @@ func TestGetMultipleAccountsParsedOutputBudget(t *testing.T) {
 	}
 	account := voteAccountForRPC(t, key, &state)
 	const count = 40
-	require.Less(t, count*len(account.Data), maxMultipleAccountsDataBytes)
+	require.Less(t, count*len(account.Data), 16<<20)
 	server, endpoint, _, wait := multipleAccountsFixtureWithCompletion(t, account)
+	// With a 16 MiB data limit a parsed answer may be 32 MiB.
+	server.SetMultipleAccountsDataLimit(16)
 	keys := strings.TrimSuffix(strings.Repeat(fmt.Sprintf(`%q,`, key), count), ",")
 	body := getBlockHistoryHTTPCall(t, endpoint, "getMultipleAccounts", fmt.Sprintf(`[[%s],{"encoding":"jsonParsed"}]`, keys))
-	requireGetBlockHistoryError(t, body, -32602, "getMultipleAccounts exceeds 32 MiB parsed response budget")
+	requireGetBlockHistoryError(t, body, -32602, "the parsed accounts asked for exceed 32 MiB, the most this node returns for one getMultipleAccounts call; ask for fewer accounts per call (the node's operator can raise rpc.multiple_accounts_max_mib)")
 	wait()
 	require.Zero(t, len(server.queryResponses))
 	// Rejection releases admission and does not change the rooted account.

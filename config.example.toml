@@ -631,6 +631,14 @@ name = "mithril"
     # account_history_dir = "<accounts>/rpc-account-history"
     # account_history_segments = 48
 
+    # The most account data, in MiB, one getMultipleAccounts call may read.
+    # A call can name 100 accounts of up to 10 MiB each, so a limit keeps one
+    # request from reading a gigabyte. The default (0) is 64, which fits
+    # several of the largest programs. Raise it, or set -1 for no limit, on a
+    # node only you call; lower it on a node open to others. A call over the
+    # limit is refused with a message saying so.
+    # multiple_accounts_max_mib = 0
+
 # ============================================================================
 # [tuning] - Performance Tuning & Profiling
 # ============================================================================

@@ -229,8 +229,22 @@ func TestGetMultipleAccountsBudgetAndRewind(t *testing.T) {
 		keys[i] = acct.Key
 	}
 	length, offset := uint64(1), uint64(0)
-	_, err := client.GetMultipleAccountsWithOpts(t.Context(), keys, &rpc.GetMultipleAccountsOpts{Encoding: solana.EncodingBase64, DataSlice: &rpc.DataSlice{Offset: &offset, Length: &length}})
-	require.ErrorContains(t, err, "16 MiB account data budget")
+	opts := &rpc.GetMultipleAccountsOpts{Encoding: solana.EncodingBase64, DataSlice: &rpc.DataSlice{Offset: &offset, Length: &length}}
+	// 17 MiB of account data: inside the default limit of 64 MiB, and with
+	// no limit; refused, with a message that says why and what to do, when
+	// the operator sets 16 MiB.
+	for _, mib := range []int{0, -1} {
+		server.SetMultipleAccountsDataLimit(mib)
+		within, err := client.GetMultipleAccountsWithOpts(t.Context(), keys, opts)
+		require.NoError(t, err, "limit %d", mib)
+		require.Len(t, within.Value, len(keys))
+		wait()
+	}
+	server.SetMultipleAccountsDataLimit(16)
+	_, err := client.GetMultipleAccountsWithOpts(t.Context(), keys, opts)
+	require.ErrorContains(t, err, "the 17 accounts asked for hold more than 16 MiB of data")
+	require.ErrorContains(t, err, "ask for fewer accounts per call")
+	require.ErrorContains(t, err, "rpc.multiple_accounts_max_mib")
 	wait()
 	require.Zero(t, len(server.queryResponses))
 	got, err := client.GetMultipleAccountsWithOpts(t.Context(), keys[:1], &rpc.GetMultipleAccountsOpts{Encoding: solana.EncodingBase64, DataSlice: &rpc.DataSlice{Offset: &offset, Length: &length}})

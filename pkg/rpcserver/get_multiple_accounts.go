@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -12,9 +14,32 @@ import (
 	"github.com/gagliardetto/solana-go"
 )
 
-const maxMultipleAccountsDataBytes = 16 << 20
+// defaultMultipleAccountsDataMiB is how much account data one
+// getMultipleAccounts call may read unless the operator sets another limit
+// (rpc.multiple_accounts_max_mib). A call can name 100 accounts of up to
+// 10 MiB each, so some bound keeps one request from reading a gigabyte; this
+// one fits several of the largest programs, which a tool forking from the
+// node asks for together.
+const defaultMultipleAccountsDataMiB = 64
 
-const maxMultipleAccountsParsedBytes = 32 << 20
+// SetMultipleAccountsDataLimit sets how many MiB of account data one
+// getMultipleAccounts call may read: zero for the default, below zero for no
+// limit. Call it before the server starts.
+func (rpcServer *RpcServer) SetMultipleAccountsDataLimit(mib int) {
+	rpcServer.multipleAccountsMiB = mib
+}
+
+// multipleAccountsLimit returns the data budget of one call in bytes and in
+// MiB; the MiB figure is zero when there is no limit.
+func (rpcServer *RpcServer) multipleAccountsLimit() (bytes uint64, mib int) {
+	switch mib = rpcServer.multipleAccountsMiB; {
+	case mib < 0:
+		return math.MaxUint64, 0
+	case mib == 0:
+		mib = defaultMultipleAccountsDataMiB
+	}
+	return uint64(mib) << 20, mib
+}
 
 // GetMultipleAccountsResp preserves request order and one bank's context.
 type GetMultipleAccountsResp struct {
@@ -60,25 +85,27 @@ func (rpcServer *RpcServer) GetMultipleAccounts(ctx context.Context, p jsonrpc.R
 	}
 	var accountSet []*accounts.Account
 	var slot uint64
+	dataLimit, limitMiB := rpcServer.multipleAccountsLimit()
 	if conf.AtSlot != nil {
 		slot = *conf.AtSlot
-		accountSet, err = rpcServer.accountsAtSlot(ctx, keys, slot, maxMultipleAccountsDataBytes)
+		accountSet, err = rpcServer.accountsAtSlot(ctx, keys, slot, dataLimit)
 	} else {
 		err = rpcServer.readView(ctx, accountReadConfig(conf), func(r *bankview.Read) error {
 			var err error
-			accountSet, err = r.AccountsWithDataLimit(ctx, keys, maxMultipleAccountsDataBytes)
+			accountSet, err = r.AccountsWithDataLimit(ctx, keys, dataLimit)
 			slot = r.View.Slot
 			return err
 		})
 	}
 	if err != nil {
 		if errors.Is(err, accountsdb.ErrAccountDataLimit) {
-			return GetMultipleAccountsResp{}, &InvalidParamsError{Message: "getMultipleAccounts exceeds 16 MiB account data budget"}
+			return GetMultipleAccountsResp{}, &InvalidParamsError{Message: fmt.Sprintf("the %d accounts asked for hold more than %d MiB of data, the most this node reads in one getMultipleAccounts call; ask for fewer accounts per call (the node's operator can raise rpc.multiple_accounts_max_mib)", len(keys), limitMiB)}
 		}
 		return GetMultipleAccountsResp{}, err
 	}
 	response := GetMultipleAccountsResp{Context: accountContext(slot), Value: make([]*GetAccountInfoRespValue, len(keys))}
-	parsedRemaining := maxMultipleAccountsParsedBytes
+	// A parsed (JSON) answer may be twice the data budget.
+	parsedLimited, parsedRemaining := limitMiB > 0, 2*limitMiB<<20
 	for i, acct := range accountSet {
 		if err := ctx.Err(); err != nil {
 			return GetMultipleAccountsResp{}, err
@@ -94,8 +121,8 @@ func (rpcServer *RpcServer) GetMultipleAccounts(ctx context.Context, p jsonrpc.R
 			if err != nil {
 				return GetMultipleAccountsResp{}, err
 			}
-			if len(encoded) > parsedRemaining {
-				return GetMultipleAccountsResp{}, &InvalidParamsError{Message: "getMultipleAccounts exceeds 32 MiB parsed response budget"}
+			if parsedLimited && len(encoded) > parsedRemaining {
+				return GetMultipleAccountsResp{}, &InvalidParamsError{Message: fmt.Sprintf("the parsed accounts asked for exceed %d MiB, the most this node returns for one getMultipleAccounts call; ask for fewer accounts per call (the node's operator can raise rpc.multiple_accounts_max_mib)", 2*limitMiB)}
 			}
 			parsedRemaining -= len(encoded)
 		}

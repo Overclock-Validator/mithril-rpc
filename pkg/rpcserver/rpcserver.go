@@ -129,12 +129,15 @@ type RpcServer struct {
 	identity             string
 	identitySource       func() string
 
-	stakeCacheOnce              sync.Once
-	stakeCache                  rootedStakeCache
-	voteRecordsOnce             sync.Once
-	voteRecords                 rootedVoteRecordCache
-	transactionHistory          *transactionhistory.Store
-	transactionReplayer         TransactionReplayer
+	stakeCacheOnce      sync.Once
+	stakeCache          rootedStakeCache
+	voteRecordsOnce     sync.Once
+	voteRecords         rootedVoteRecordCache
+	transactionHistory  *transactionhistory.Store
+	transactionReplayer TransactionReplayer
+	// multipleAccountsMiB is the operator's getMultipleAccounts data limit
+	// (see SetMultipleAccountsDataLimit).
+	multipleAccountsMiB         int
 	historyRecorderStatus       func() (bool, string)
 	historyWatched              atomic.Int64
 	transactionHistoryReads     chan struct{}
