@@ -39,3 +39,25 @@ func TestPrivateReplayNeverReplacesProgramCacheEntry(t *testing.T) {
 	got, _ = db.MaybeGetProgramFromCache(other)
 	require.Same(t, current, got)
 }
+
+// Closing a program in a private replay leaves the shared cache alone; the
+// node's own replay still removes the entry, and a speculative run does not.
+func TestPrivateReplayNeverRemovesProgramCacheEntry(t *testing.T) {
+	cache := accountsdb.NewWeightedCache[solana.PublicKey, *accountsdb.ProgramCacheEntry](64, func(solana.PublicKey, *accountsdb.ProgramCacheEntry) uint32 { return 1 })
+	db := &accountsdb.AccountsDb{ProgramCache: cache}
+	program := solana.PublicKey{1}
+	node := &ExecutionCtx{SlotCtx: &SlotCtx{AccountsDb: db}}
+	addProgramToCache(node, program, &accountsdb.ProgramCacheEntry{DeploymentSlot: 200})
+
+	removeProgramFromCache(&ExecutionCtx{SlotCtx: &SlotCtx{AccountsDb: db, PrivateReplay: true}}, program)
+	_, ok := db.MaybeGetProgramFromCache(program)
+	require.True(t, ok, "a query removed the node's entry")
+	removeProgramFromCache(&ExecutionCtx{SlotCtx: &SlotCtx{AccountsDb: db}, Speculative: true}, program)
+	_, ok = db.MaybeGetProgramFromCache(program)
+	require.True(t, ok)
+	removeProgramFromCache(&ExecutionCtx{}, program) // no bank: nothing to do
+
+	removeProgramFromCache(node, program)
+	_, ok = db.MaybeGetProgramFromCache(program)
+	require.False(t, ok)
+}

@@ -53,7 +53,7 @@ var directStateReads = map[string]string{
 	"sealevel/blockhash_nonce.go MaybeAdvanceNonceAccountForFailedTx GetAccountFromAccountsDb":       "1 commit",
 	"sealevel/bpf_loader.go BpfLoaderProgramExecute GetAccountFromAccountsDb":                        "2 parent",
 	"sealevel/bpf_loader.go BpfLoaderProgramExecute getProgramAccountSource":                         "1 parent",
-	"sealevel/bpf_loader.go UpgradeableLoaderClose AccountsDb.RemoveProgramFromCache":                "1 publish",
+	"sealevel/bpf_loader.go removeProgramFromCache AccountsDb.RemoveProgramFromCache":                "1 publish",
 	"sealevel/bpf_loader.go addProgramToCache AccountsDb.AddProgramToCache":                          "1 publish",
 	"sealevel/bpf_loader.go addProgramToCache AccountsDb.AddProgramToCacheIfAbsent":                  "1 publish",
 	"sealevel/bpf_loader.go executeProgramFromSource AccountsDb.MaybeGetProgramFromCache":            "1 cache",

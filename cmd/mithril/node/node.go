@@ -2742,13 +2742,17 @@ postBootstrap:
 		}
 		rpcServer.InitTransactionHistory(historyStore)
 		rpcServer.SetMultipleAccountsDataLimit(config.GetInt("rpc.multiple_accounts_max_mib"))
-		if historyStore == nil && rpcAccountHistory && replay.ReplayHintsEnabled() {
+		rpcServer.SetRequestLimits(config.GetInt("rpc.max_request_mb"), config.GetInt("rpc.max_batch_calls"))
+		if historyStore == nil && rpcAccountHistory {
 			// No stored transaction history: getTransaction executes the
 			// transaction again on account history, one query at a time on
 			// one thread. It covers folded blocks whose shreds are still in
 			// the spool or among the kept blocks
-			// (storage.block_retention_slots).
-			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1})
+			// (storage.block_retention_slots). Without recorded hints
+			// (MITHRIL_REPLAY_HINTS=1) a transaction lookup replays its fold,
+			// which takes seconds; block time, headers, whole blocks and
+			// simulation on a past slot need no hints.
+			rpcServer.InitTransactionReplayer(&replay.CheckpointQuerier{DB: accountsDb, Persisted: mithrilState, ShredDir: catchupShredSpoolDir(), BlockDir: turbine.BlockRetentionDir(), ArchiveDir: turbine.BlockArchiveDir(), Workers: 1, NoHints: !replay.ReplayHintsEnabled()})
 		}
 		if historySession != nil {
 			historySession.SetWatch(rpcWatch)

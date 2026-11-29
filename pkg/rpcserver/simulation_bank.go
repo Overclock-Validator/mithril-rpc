@@ -312,7 +312,16 @@ func (view *simulationAccounts) override(key solana.PublicKey, overrides map[sol
 		}
 		acct = nil
 	}
+	// (A whole account always carries data, charged below against what was
+	// just given back; acct is nil here, so nothing is given back twice.)
 	if acct == nil {
+		// An account that does not exist needs lamports to be created:
+		// data, an owner or the executable flag alone would be dropped
+		// without a word, since an account with no lamports is no account.
+		if !change.whole && change.lamports == nil && (change.hasData || change.owner != nil || change.executable != nil) {
+			view.err = &InvalidParamsError{Message: fmt.Sprintf("accountOverrides for %s sets data, owner or executable on an account that does not exist at that slot; give it lamports too", key)}
+			return
+		}
 		acct = &accounts.Account{Key: key, Owner: addresses.SystemProgramAddr, RentEpoch: math.MaxUint64}
 	} else {
 		acct = acct.Clone()
@@ -321,6 +330,9 @@ func (view *simulationAccounts) override(key solana.PublicKey, overrides map[sol
 		acct.Lamports = *change.lamports
 	}
 	if change.hasData {
+		// The new data takes the place of the data captured for the
+		// account: that is given back before the new is charged.
+		view.remaining += uint64(len(acct.Data))
 		if uint64(len(change.data)) > view.remaining {
 			view.err = accountsdb.ErrAccountDataLimit
 			return
@@ -475,4 +487,14 @@ func newSimulationBankContext(bank *replay.ChainTipSnapshot, db *accountsdb.Acco
 		return nil, err
 	}
 	return ctx, nil
+}
+
+// simulationViewError turns a failure of the simulation's account capture
+// into what the caller is told: asking for more account data than one
+// simulation may hold is a bad request, not an internal error.
+func simulationViewError(err error) error {
+	if errors.Is(err, accountsdb.ErrAccountDataLimit) {
+		return &InvalidParamsError{Message: fmt.Sprintf("the accounts of this simulation hold more than %d MiB of data, the most one simulation may load", maxSimulationAccountBytes>>20)}
+	}
+	return err
 }

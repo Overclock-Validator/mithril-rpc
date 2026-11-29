@@ -1,6 +1,7 @@
 package rpcserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -253,6 +254,10 @@ func checkSimulateConfig(conf simulateTransactionConfig) error {
 				Message: "base58 encoding not supported",
 			}
 		}
+		// An unknown name is a bad request, not base64 by default.
+		if _, err := parseGetAcctDataEncodingType(conf.accounts.encoding); err != nil {
+			return &InvalidParamsError{Message: fmt.Sprintf("unsupported accounts encoding: %s", conf.accounts.encoding)}
+		}
 	}
 
 	return nil
@@ -274,11 +279,11 @@ func (rpcServer *RpcServer) simulateDecoded(ctx context.Context, tx *solana.Tran
 	}
 	slotCtx, resolved, view, bank, lookupErr, err := rpcServer.prepareSimulation(ctx, tx, conf.commitment, conf.minContextSlot, responseKeys, true, conf.past, carried)
 	if err != nil {
-		return SimulateTransactionResp{}, nil, err
+		return SimulateTransactionResp{}, nil, simulationViewError(err)
 	}
 	defer func() {
 		if view.err != nil {
-			response, left, responseErr = SimulateTransactionResp{}, nil, view.err
+			response, left, responseErr = SimulateTransactionResp{}, nil, simulationViewError(view.err)
 		} else if err := ctx.Err(); err != nil {
 			response, left, responseErr = SimulateTransactionResp{}, nil, err
 		}
@@ -561,7 +566,13 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 			Executable *bool   `json:"executable"`
 		} `json:"accountOverrides"`
 	}
-	if err := json.Unmarshal(params[1], &options); err != nil {
+	// An unknown field is refused, unlike in Agave, which ignores it. This
+	// node adds options that change which state a simulation runs on (slot,
+	// accountOverrides): a misspelt one must not silently mean "simulate on
+	// the present state".
+	decoder := json.NewDecoder(bytes.NewReader(params[1]))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&options); err != nil {
 		return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid simulateTransaction config: %v", err)}
 	}
 
@@ -613,7 +624,9 @@ func parseSimulateConfig(params []json.RawMessage) (simulateTransactionConfig, e
 		if err != nil {
 			return conf, &InvalidParamsError{Message: fmt.Sprintf("invalid accountOverrides address %q", address)}
 		}
-		if sealevel.IsBankSysvarAccount(key) {
+		// The instructions sysvar is built for each transaction and is not
+		// an account of the bank; an override of it would do nothing.
+		if sealevel.IsBankSysvarAccount(key) || key == solana.PublicKey(sealevel.SysvarInstructionsAddr) {
 			return conf, &InvalidParamsError{Message: fmt.Sprintf("accountOverrides cannot replace the sysvar %s", address)}
 		}
 		change := accountOverride{lamports: fields.Lamports, executable: fields.Executable}

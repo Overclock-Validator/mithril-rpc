@@ -666,6 +666,15 @@ name = "mithril"
     # limit is refused with a message saying so.
     # multiple_accounts_max_mib = 0
 
+    # The largest HTTP request, in MiB, and the most calls in one JSON-RPC
+    # batch. The defaults (0) are 16 MiB and 100 calls: room for a simulation
+    # with a large account override or a long simulateTransactions list, far
+    # below what an unbounded server would read. Agave accepts 50 KiB; lower
+    # these on a node open to others. -1 removes a limit, for a node only
+    # you call.
+    # max_request_mb = 0
+    # max_batch_calls = 0
+
 # ============================================================================
 # [tuning] - Performance Tuning & Profiling
 # ============================================================================
