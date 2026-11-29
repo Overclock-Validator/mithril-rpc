@@ -149,12 +149,28 @@ func (q *CheckpointQuerier) epochFeaturesAt(ctx context.Context, source *history
 	if err != nil {
 		return nil, err
 	}
-	cf := &cachedEpochFeatures{
-		settledKeys:  make([]solana.PublicKey, 0, len(loaded)),
-		settledAccts: make([]*accounts.Account, 0, len(loaded)),
-		activated:    make([]activatedFeatureGate, 0, len(loaded)),
+	cf, err := settledFeatures(features.AllFeatureGates, loaded)
+	if err != nil {
+		return nil, err
 	}
-	for i, gate := range features.AllFeatureGates {
+	if len(q.epochFeatures) >= 4 {
+		clear(q.epochFeatures)
+	}
+	q.epochFeatures[epoch] = cf
+	return cf, nil
+}
+
+// settledFeatures picks, from the feature gate accounts read for an epoch,
+// the activated ones: their gates with activation slots, and the accounts
+// themselves to preload. The accounts are read once per epoch, at whichever
+// slot was asked first. That is right for building the bank, since a feature
+// activates only at an epoch boundary, and as account state it is right for
+// the activated ones, which no longer change. A gate that is absent or
+// pending can be created or funded in the middle of the epoch, so it is not
+// preloaded: a transaction that touches one reads it as of its own slot.
+func settledFeatures(gates []features.FeatureGate, loaded []*accounts.Account) (*cachedEpochFeatures, error) {
+	cf := &cachedEpochFeatures{}
+	for i, gate := range gates {
 		acct := loaded[i]
 		if acct == nil || acct.Lamports == 0 || acct.Owner != addresses.FeatureAddr {
 			continue
@@ -169,10 +185,6 @@ func (q *CheckpointQuerier) epochFeaturesAt(ctx context.Context, source *history
 			cf.settledAccts = append(cf.settledAccts, acct)
 		}
 	}
-	if len(q.epochFeatures) >= 4 {
-		clear(q.epochFeatures)
-	}
-	q.epochFeatures[epoch] = cf
 	return cf, nil
 }
 
@@ -206,28 +218,6 @@ func (q *CheckpointQuerier) epochStakesSnapshot(s *state.MithrilState, slot, epo
 	q.epochStakes[key] = cachedEpochStakes{raw: append([]byte(nil), data...), snap: view}
 	q.stakesMu.Unlock()
 	return view, nil
-}
-
-// forgetUnsettledFeatures drops from the preloaded accounts every feature
-// gate account that is not an activated feature. The feature accounts are
-// read once per epoch, at whichever slot was asked first, which is right for
-// building the bank: a feature activates only at an epoch boundary, so the
-// active set is the same all epoch. As account state it is right only for
-// the activated ones, which no longer change. A gate that is absent or
-// pending can be created or funded in the middle of the epoch, so a
-// transaction that touches one must read it as of its own slot, not as of the
-// slot another query happened to ask about.
-func (t *checkpointTail) forgetUnsettledFeatures(keys []solana.PublicKey, loaded []*accounts.Account) {
-	for i, key := range keys {
-		acct := loaded[i]
-		if acct != nil && acct.Lamports != 0 && acct.Owner == addresses.FeatureAddr {
-			var feature features.FeatureAcct
-			if feature.UnmarshalWithDecoder(bin.NewBinDecoder(acct.Data)) == nil && feature.ActivatedAt != nil {
-				continue
-			}
-		}
-		delete(t.preloaded, key)
-	}
 }
 
 // blockhashQueueAfter extends the recent blockhash queue of a chunk's last
