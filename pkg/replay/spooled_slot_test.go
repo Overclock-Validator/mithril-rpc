@@ -107,3 +107,22 @@ func TestMeasureSpooledSlotFormats(t *testing.T) {
 	t.Logf("bytes per slot: raw %d | data shreds uncompressed %d | compact %d (%.1f%% of raw)", rawBytes/int64(slots), dataBytes/int64(slots), compactBytes/int64(slots), 100*float64(compactBytes)/float64(rawBytes))
 	t.Logf("ms per slot: raw read %.2f + assemble and decode %.2f | compact decompress %.2f + assemble and decode %.2f | compacting %.2f", per(readRaw), per(decodeRaw), per(readCompact), per(decodeCompact), per(encode))
 }
+
+// A running node appends to the files queries read: a record only partly
+// written is left out, and whether the rest is a whole block is the decoder's
+// question.
+func TestReadSpooledSlotSkipsAPartlyWrittenRecord(t *testing.T) {
+	dir := t.TempDir()
+	spool, err := turbine.OpenShredSpool(dir, 1<<20)
+	require.NoError(t, err)
+	spool.Append(7, []byte("one"))
+	spool.Append(7, []byte("two"))
+	spool.Close()
+	path := filepath.Join(dir, turbine.SpoolFileName(7))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(path, info.Size()-1))
+	packets, err := ReadSpooledSlot(7, dir)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("one")}, packets)
+}
