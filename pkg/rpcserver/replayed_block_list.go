@@ -103,8 +103,12 @@ func (server *RpcServer) replayedBlocks(ctx context.Context, lister blockLister,
 }
 
 // firstReplayedBlock is the first block getBlock serves whole.
-func firstReplayedBlock(ctx context.Context, lister blockLister) (uint64, error) {
-	slot, ok, err := lister.FirstHeldBlock(ctx)
+func (server *RpcServer) firstReplayedBlock(ctx context.Context, lister blockLister) (slot uint64, err error) {
+	var ok bool
+	err = server.outsideRecoveryGate(func() (err error) {
+		slot, ok, err = lister.FirstHeldBlock(ctx)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}

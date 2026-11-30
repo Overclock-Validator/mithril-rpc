@@ -95,6 +95,7 @@ type rpcMethods interface {
 type RpcServer struct {
 	historyRecoveryMu      sync.RWMutex
 	historyRecoveryPending bool
+	historyRecoveries      uint64 // recoveries begun
 
 	// bankViews holds the completed banks replay publishes for reads.
 	bankViews bankview.Publisher
@@ -401,6 +402,9 @@ func (rpcServer *RpcServer) SetHistoryRecoveryPending(pending bool) {
 	rpcServer.historyRecoveryMu.Lock()
 	defer rpcServer.historyRecoveryMu.Unlock()
 	rpcServer.historyRecoveryPending = pending
+	if pending {
+		rpcServer.historyRecoveries++
+	}
 	if pending && rpcServer.epochRewards != nil {
 		rpcServer.epochRewards.ResetPublished()
 	}

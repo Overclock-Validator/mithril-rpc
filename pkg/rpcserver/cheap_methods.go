@@ -126,35 +126,49 @@ func (rpcServer *RpcServer) GetBlockTime(ctx context.Context, p jsonrpc.RawParam
 
 var errHistoryRecovering = errors.New("RPC history is unavailable during account recovery")
 
-func (rpcServer *RpcServer) historyRecovering() bool {
-	rpcServer.historyRecoveryMu.RLock()
-	defer rpcServer.historyRecoveryMu.RUnlock()
-	return rpcServer.historyRecoveryPending
+// outsideRecoveryGate runs a history read that can take long without holding
+// the recovery gate, which replay takes to publish each finalized prefix. The
+// answer is refused when a recovery was under way or began meanwhile.
+func (rpcServer *RpcServer) outsideRecoveryGate(read func() error) error {
+	state := func() (pending bool, begun uint64) {
+		rpcServer.historyRecoveryMu.RLock()
+		defer rpcServer.historyRecoveryMu.RUnlock()
+		return rpcServer.historyRecoveryPending, rpcServer.historyRecoveries
+	}
+	pending, before := state()
+	if pending {
+		return errHistoryRecovering
+	}
+	if err := read(); err != nil {
+		return err
+	}
+	if _, after := state(); after != before {
+		return errHistoryRecovering
+	}
+	return nil
 }
 
 // replayedBlockTime is getBlockTime on a node that stores no block history.
-// The recovery gate is not held while it reads: the read can wait for a fold,
-// and replay takes the gate to publish each finalized prefix. The gate is
-// asked again before answering.
-func (rpcServer *RpcServer) replayedBlockTime(ctx context.Context, slot uint64) (*int64, error) {
-	if rpcServer.historyRecovering() {
-		return nil, errHistoryRecovering
-	}
-	// A finalized block not folded yet is still held by the bank views.
-	block, err := rpcServer.unfoldedBlockHeader(ctx, slot)
+func (rpcServer *RpcServer) replayedBlockTime(ctx context.Context, slot uint64) (at *int64, err error) {
+	err = rpcServer.outsideRecoveryGate(func() error {
+		// A finalized block not folded yet is still held by the bank views.
+		block, err := rpcServer.unfoldedBlockHeader(ctx, slot)
+		if err != nil {
+			return err
+		}
+		if block == nil {
+			// The folded block's clock, read from account history.
+			if block, err = rpcServer.transactionReplayer.BlockHeaderOnly(ctx, slot); err != nil {
+				return replayedBlockRPCError(ctx, slot, err)
+			}
+		}
+		at = block.BlockTime
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if block == nil {
-		// The folded block's clock, read from account history.
-		if block, err = rpcServer.transactionReplayer.BlockHeaderOnly(ctx, slot); err != nil {
-			return nil, replayedBlockRPCError(ctx, slot, err)
-		}
-	}
-	if rpcServer.historyRecovering() {
-		return nil, errHistoryRecovering
-	}
-	return block.BlockTime, nil
+	return at, nil
 }
 
 // GetBlocksWithLimit returns up to limit retained rooted blocks from start.
