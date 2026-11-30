@@ -49,7 +49,7 @@ func (rpcServer *RpcServer) GetFeeForMessage(ctx context.Context, p jsonrpc.RawP
 	}
 	var resp GetFeeForMessageResp
 	err = rpcServer.readView(ctx, commitment, func(r *bankview.Read) error {
-		resp = GetFeeForMessageResp{Context: GetLatestBlockhashRespContext{Slot: r.View.Slot}}
+		resp = GetFeeForMessageResp{Context: GetLatestBlockhashRespContext{ApiVersion: apiVersion(), Slot: r.View.Slot}}
 		valid, err := blockhashValidAt(r, msg.RecentBlockhash)
 		if err != nil || !valid {
 			return err

@@ -40,6 +40,9 @@ func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.Raw
 	if err := requireNoParams(p, "minimumLedgerSlot"); err != nil {
 		return 0, err
 	}
+	if lister := rpcServer.replayedBlockLister(); lister != nil {
+		return firstReplayedBlock(ctx, lister)
+	}
 	if rpcServer.blockHistory == nil {
 		return 0, errors.New("node has no retained block history")
 	}
@@ -54,6 +57,9 @@ func (rpcServer *RpcServer) GetFirstAvailableBlock(ctx context.Context, p jsonrp
 	}
 	if err := requireNoParams(p, "getFirstAvailableBlock"); err != nil {
 		return 0, err
+	}
+	if lister := rpcServer.replayedBlockLister(); lister != nil {
+		return firstReplayedBlock(ctx, lister)
 	}
 	if rpcServer.blockHistory == nil {
 		return 0, errors.New("node has no retained block history")
@@ -242,13 +248,14 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 		if config.encoding != "json" && config.encoding != "base64" {
 			return GetBlockResp{}, &InvalidParamsError{Message: "replayed blocks support json and base64 encoding"}
 		}
-	case "none", "signatures":
+	case "none", "signatures", "accounts":
 	default:
-		return GetBlockResp{}, &InvalidParamsError{Message: "replayed blocks support full, signatures and none transactionDetails"}
+		return GetBlockResp{}, &InvalidParamsError{Message: "replayed blocks support full, accounts, signatures and none transactionDetails"}
 	}
 	// A header alone is a few hundred bytes read from account history: it
 	// takes no response permit, which bounds the large answers.
 	headerOnly := config.details == "none" && !config.rewards
+	execute := config.details == "full" || config.details == "accounts" || config.rewards
 	var block *replay.BlockReplay
 	var err error
 	if headerOnly {
@@ -263,7 +270,7 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 		// A finalized block not folded yet: its signatures from the shreds
 		// the node still holds, or the whole block executed again on the
 		// bank the views retain.
-		if block, err = rpcServer.tailReplayedBlock(ctx, slot, config.details == "full" || config.rewards); err != nil {
+		if block, err = rpcServer.tailReplayedBlock(ctx, slot, execute); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return GetBlockResp{}, ctxErr
 			}
@@ -274,7 +281,7 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 		// Rewards and results come only from executing the block.
 		read := rpcServer.transactionReplayer.BlockHeader
 		switch {
-		case config.details == "full" || config.rewards:
+		case execute:
 			read = rpcServer.transactionReplayer.ReplayBlock
 		case headerOnly:
 			read = rpcServer.transactionReplayer.BlockHeaderOnly
@@ -307,13 +314,17 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 		for i, signature := range block.Signatures {
 			response.Signatures[i] = signature.String()
 		}
-	case "full":
+	case "full", "accounts":
 		response.Transactions = make([]historyTransactionResponse, len(block.Records))
 		for i, record := range block.Records {
 			if err := ctx.Err(); err != nil {
 				return GetBlockResp{}, err
 			}
-			response.Transactions[i], err = encodeHistoryTransaction(record, config.encoding, config.maxVersion)
+			encoding := config.encoding
+			if config.details == "accounts" {
+				encoding = "json"
+			}
+			response.Transactions[i], err = encodeHistoryTransaction(record, encoding, config.maxVersion)
 			if err != nil {
 				return GetBlockResp{}, err
 			}
@@ -322,6 +333,9 @@ func (rpcServer *RpcServer) replayedBlock(ctx context.Context, slot uint64, conf
 				logs = block.Logs[i]
 			}
 			finishReplayedTransaction(&response.Transactions[i], logs)
+			if config.details == "accounts" {
+				transactionAccountsOnly(&response.Transactions[i], config.rewards)
+			}
 		}
 	}
 	return response, nil

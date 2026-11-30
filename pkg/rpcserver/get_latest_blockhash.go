@@ -10,7 +10,8 @@ import (
 )
 
 type GetLatestBlockhashRespContext struct {
-	Slot uint64 `json:"slot"`
+	ApiVersion string `json:"apiVersion"`
+	Slot       uint64 `json:"slot"`
 }
 
 type GetLatestBlockhashRespValue struct {
@@ -44,5 +45,5 @@ func (rpcServer *RpcServer) GetLatestBlockhash(ctx context.Context, p jsonrpc.Ra
 		Blockhash:            base58.Encode(view.Blockhash[:]),
 		LastValidBlockHeight: view.BlockHeight + maxProcessingAge,
 	}
-	return GetLatestBlockhashResp{Context: GetLatestBlockhashRespContext{Slot: view.Slot}, Value: val}, nil
+	return GetLatestBlockhashResp{Context: GetLatestBlockhashRespContext{ApiVersion: apiVersion(), Slot: view.Slot}, Value: val}, nil
 }
