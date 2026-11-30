@@ -1,6 +1,7 @@
 package history
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -449,6 +450,74 @@ func (s *Store) Skipped(slot uint64) (bool, error) {
 		return next.BlockHeight == prev.BlockHeight+1, nil
 	}
 	return false, nil
+}
+
+// BlockSlots lists the slots from through to that have a block, ascending.
+// complete is false when the records do not cover the whole range: part of it
+// is outside history, or folded without bank context.
+func (s *Store) BlockSlots(ctx context.Context, from, to uint64) (slots []uint64, complete bool, err error) {
+	if from > to {
+		return []uint64{}, true, nil
+	}
+	s.mu.RLock()
+	var paths []string
+	next := from // the first slot no chunk read so far covers
+	if len(s.segments) > 0 && from >= s.segments[0].floor {
+		for _, seg := range s.segments {
+			for _, c := range seg.chunks {
+				if next <= to && c.from <= next && c.to >= next {
+					paths = append(paths, c.bankPath())
+					next = c.to + 1
+				}
+			}
+		}
+	}
+	s.mu.RUnlock()
+	if next <= to {
+		return nil, false, nil
+	}
+	slots = []uint64{}
+	var last uint64 // block height of the record before
+	for i, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		d, err := readBankFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		// A fold ends at a block, so a file that does not end at its chunk
+		// record's slot lacks the last one.
+		n := len(d.Slots)
+		if n == 0 || d.Top == nil || d.Top.Slot != d.Slots[n-1].Slot {
+			return nil, false, nil
+		}
+		if first := d.Slots[0]; i == 0 && from < first.Slot {
+			prev, err := s.BankAt(first.Parent)
+			if errors.Is(err, ErrNoBank) {
+				return nil, false, nil
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			if prev.Slot >= first.Slot || first.BlockHeight != prev.BlockHeight+1 {
+				return nil, false, nil
+			}
+		}
+		for k, r := range d.Slots {
+			if (i > 0 || k > 0) && r.BlockHeight != last+1 {
+				return nil, false, nil // a block between them is not recorded
+			}
+			last = r.BlockHeight
+			if r.Slot >= from && r.Slot <= to {
+				slots = append(slots, r.Slot)
+			}
+		}
+	}
+	return slots, true, nil
 }
 
 // ChunkBankAtOrBefore returns the newest chunk record whose slot is at or

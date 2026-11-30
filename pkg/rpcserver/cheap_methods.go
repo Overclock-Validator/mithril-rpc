@@ -175,6 +175,20 @@ func (server *RpcServer) GetBlocksWithLimit(ctx context.Context, p jsonrpc.RawPa
 		if w := min(span, blockhistory.MaxBlocksRange); start <= math.MaxUint64-w {
 			end = start + w - 1
 		}
+		if lister := server.replayedBlockLister(); lister != nil {
+			slots, tip, err := server.replayedBlocks(ctx, lister, start, end, config)
+			if err != nil {
+				return nil, err
+			}
+			if uint64(len(slots)) >= limit {
+				return slots[:limit], nil
+			}
+			if span >= blockhistory.MaxBlocksRange || end >= tip {
+				return slots, nil
+			}
+			span = min(span*2, blockhistory.MaxBlocksRange)
+			continue
+		}
 		var previous historyReadStamp
 		var slots []uint64
 		for attempt := 0; ; attempt++ {

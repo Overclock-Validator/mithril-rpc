@@ -26,6 +26,16 @@ func (server *RpcServer) GetBlocks(ctx context.Context, p jsonrpc.RawParams) ([]
 	if err := acquireQueryResponse(ctx); err != nil {
 		return nil, err
 	}
+	if lister := server.replayedBlockLister(); lister != nil {
+		last := uint64(math.MaxUint64)
+		if end != nil {
+			last = *end
+		} else if start <= math.MaxUint64-blockhistory.MaxBlocksRange {
+			last = start + blockhistory.MaxBlocksRange
+		}
+		slots, _, err := server.replayedBlocks(ctx, lister, start, last, config)
+		return slots, err
+	}
 	var previous historyReadStamp
 	for attempt := 0; ; attempt++ {
 		slots, err := server.getBlocksOnce(ctx, start, end, config, &previous)

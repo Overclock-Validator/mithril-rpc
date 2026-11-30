@@ -113,7 +113,7 @@ func (rpcServer *RpcServer) watchSentSignature(sig solana.Signature) {
 // historyAvailable returns the indexer, or an error when history is off.
 func (rpcServer *RpcServer) historyAvailable() (*rpcindex.Indexer, error) {
 	if rpcServer.history == nil {
-		return nil, &InvalidParamsError{Message: "transaction history is not enabled on this node"}
+		return nil, &InvalidParamsError{Message: "this node keeps no index for this method; set rpc.serve to wallet or above"}
 	}
 	if err := rpcServer.history.Err(); err != nil {
 		return nil, fmt.Errorf("transaction history store failed: %w", err)

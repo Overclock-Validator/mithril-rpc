@@ -36,6 +36,9 @@ const maxCompactSlotBytes = 256 << 20
 // CompactFileName is the name of slot's file in a compact block directory.
 func CompactFileName(slot uint64) string { return fmt.Sprintf("c%d.shreds.zst", slot) }
 
+// CompactSlotFromName parses a compact block file name (CompactFileName).
+func CompactSlotFromName(name string) (uint64, bool) { return compactSlotFromName(name) }
+
 func compactSlotFromName(name string) (uint64, bool) {
 	if !strings.HasPrefix(name, "c") || !strings.HasSuffix(name, ".shreds.zst") {
 		return 0, false

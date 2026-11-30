@@ -63,11 +63,13 @@ func (capture *blockMetadataCapture) beginGroup(ctx *sealevel.SlotCtx, txs []*so
 		capture.fail(err)
 		return nil
 	}
+	tokens.partial = selected != nil
 	capture.seen += len(txs)
 	capture.expected += len(captured)
 	group := &transactionMetadataGroup{captures: make([]transactionMetadataCapture, len(txs)), tokens: tokens, selected: selected}
 	for i := range group.captures {
 		group.captures[i].budget = &capture.budget
+		group.captures[i].readMints = tokens.partial
 	}
 	return group
 }

@@ -63,7 +63,7 @@ func (rpcServer *RpcServer) GetSlotStatus(ctx context.Context, p jsonrpc.RawPara
 		return GetSlotStatusResp{}, err
 	}
 	var resp GetSlotStatusResp
-	resp.Context.Slot = processed
+	resp.Context = GetLatestBlockhashRespContext{ApiVersion: apiVersion(), Slot: processed}
 	resp.Value.NotarizationSource = "finality"
 	if certificate {
 		resp.Value.NotarizationSource = "certificate"

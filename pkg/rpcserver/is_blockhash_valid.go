@@ -39,7 +39,7 @@ func (rpcServer *RpcServer) IsBlockhashValid(ctx context.Context, p jsonrpc.RawP
 		if err != nil {
 			return err
 		}
-		resp = IsBlockhashValidResp{Context: GetLatestBlockhashRespContext{Slot: r.View.Slot}, Value: valid}
+		resp = IsBlockhashValidResp{Context: GetLatestBlockhashRespContext{ApiVersion: apiVersion(), Slot: r.View.Slot}, Value: valid}
 		return nil
 	})
 	return resp, err

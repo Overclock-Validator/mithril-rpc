@@ -339,3 +339,120 @@ func TestTransactionTokenFiltersAndResolvedLookups(t *testing.T) {
 	_, ok := snapshot.Mints[key]
 	require.True(t, ok, "ALT writable keys must carry invalidation state")
 }
+
+// When only some of a group's transactions are captured, a token account and
+// a mint that an uncaptured one creates are unknown when the group starts. The
+// captured transaction's balances must not depend on that.
+func TestTransactionTokenPartialGroup(t *testing.T) {
+	payer, key, mintKey := solana.PublicKey{1}, solana.PublicKey{3}, solana.PublicKey{4}
+	mint := tokenCaptureMint(mintKey, solana.TokenProgramID, 6, 82)
+	for _, mintExists := range []bool{true, false} {
+		for _, named := range []bool{false, true} { // whether the captured transaction names the mint
+			ctx := tokenCaptureContext(t)
+			if mintExists {
+				ctx = tokenCaptureContext(t, mint)
+			}
+			tx := tokenCaptureTransaction(payer, key)
+			if named {
+				tx = tokenCaptureTransaction(payer, key, mintKey)
+			}
+			group, err := prepareTransactionTokenGroup(ctx, []*solana.Transaction{tx})
+			require.NoError(t, err)
+			group.partial = true
+			// The uncaptured transaction.
+			require.NoError(t, ctx.SetAccount(mintKey, mint))
+			require.NoError(t, ctx.SetAccount(key, tokenCaptureAccount(key, mintKey, solana.TokenProgramID, 5, 165)))
+
+			pre, err := captureTransactionTokenSnapshot(ctx, tx)
+			require.NoError(t, err)
+			require.NoError(t, pre.readMints(ctx))
+			// The captured one closes the account.
+			require.NoError(t, ctx.SetAccount(key, &accounts.Account{Key: key}))
+			post, err := captureTransactionTokenSnapshot(ctx, tx)
+			require.NoError(t, err)
+			require.NoError(t, post.readMints(ctx))
+			before, after, err := group.resolve(pre, post)
+			require.NoError(t, err, "mint exists %v named %v", mintExists, named)
+			require.Len(t, before, 1)
+			require.Equal(t, uint8(6), before[0].Decimals)
+			require.Equal(t, uint64(5), before[0].Amount)
+			require.Empty(t, after)
+		}
+	}
+}
+
+// Two captured transactions in one partial group: the first closes a mint,
+// then an uncaptured one opens it again with other decimals before the second.
+func TestTransactionTokenPartialGroupTwoCaptured(t *testing.T) {
+	payer, key, other, mintKey := solana.PublicKey{1}, solana.PublicKey{3}, solana.PublicKey{5}, solana.PublicKey{4}
+	ctx := tokenCaptureContext(t, tokenCaptureMint(mintKey, solana.Token2022ProgramID, 6, 82))
+	closes, uses := tokenCaptureTransaction(payer, key, mintKey), tokenCaptureTransaction(payer, other)
+	group, err := prepareTransactionTokenGroup(ctx, []*solana.Transaction{closes, uses})
+	require.NoError(t, err)
+	group.partial = true
+	snapshot := func(tx *solana.Transaction) transactionTokenSnapshot {
+		s, err := captureTransactionTokenSnapshot(ctx, tx)
+		require.NoError(t, err)
+		require.NoError(t, s.readMints(ctx))
+		return s
+	}
+	preClose := snapshot(closes)
+	require.NoError(t, ctx.SetAccount(mintKey, &accounts.Account{Key: mintKey}))
+	postClose := snapshot(closes)
+	require.NoError(t, ctx.SetAccount(mintKey, tokenCaptureMint(mintKey, solana.Token2022ProgramID, 9, 82)))
+	require.NoError(t, ctx.SetAccount(other, tokenCaptureAccount(other, mintKey, solana.Token2022ProgramID, 5, 165)))
+	preUse := snapshot(uses)
+	postUse := snapshot(uses)
+
+	_, _, err = group.resolve(preClose, postClose)
+	require.NoError(t, err)
+	require.False(t, group.mints[mintKey].Valid)
+	before, after, err := group.resolve(preUse, postUse)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Equal(t, uint8(9), before[0].Decimals)
+	require.Equal(t, before, after)
+}
+
+// The group starts with a token account and its mint known; then an uncaptured
+// transaction closes the mint and opens it again with other decimals. Pre and
+// post each take the mint as it stood for them.
+func TestTransactionTokenPartialGroupRecreatedMint(t *testing.T) {
+	payer, key, mintKey := solana.PublicKey{1}, solana.PublicKey{3}, solana.PublicKey{4}
+	mint := func(decimals byte) *accounts.Account {
+		return tokenCaptureMint(mintKey, solana.Token2022ProgramID, decimals, 82)
+	}
+	for _, betweenSides := range []bool{false, true} {
+		for _, amount := range []uint64{0, 5} {
+			held := tokenCaptureAccount(key, mintKey, solana.Token2022ProgramID, amount, 165)
+			ctx := tokenCaptureContext(t, mint(6), held)
+			tx := tokenCaptureTransaction(payer, key)
+			group, err := prepareTransactionTokenGroup(ctx, []*solana.Transaction{tx})
+			require.NoError(t, err)
+			require.Equal(t, uint8(6), group.mints[mintKey].Decimals)
+			group.partial = true
+			snapshot := func() transactionTokenSnapshot {
+				s, err := captureTransactionTokenSnapshot(ctx, tx)
+				require.NoError(t, err)
+				require.NoError(t, s.readMints(ctx))
+				return s
+			}
+			wantPre := uint8(9)
+			if betweenSides {
+				wantPre = 6
+			} else {
+				require.NoError(t, ctx.SetAccount(mintKey, mint(9)))
+			}
+			pre := snapshot()
+			require.NoError(t, ctx.SetAccount(mintKey, mint(9)))
+			post := snapshot()
+			before, after, err := group.resolve(pre, post)
+			require.NoError(t, err)
+			require.Len(t, before, 1)
+			require.Len(t, after, 1)
+			require.Equal(t, wantPre, before[0].Decimals)
+			require.Equal(t, uint8(9), after[0].Decimals)
+			require.Equal(t, amount, before[0].Amount)
+		}
+	}
+}

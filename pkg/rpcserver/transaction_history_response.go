@@ -36,6 +36,30 @@ type historyTransactionMeta struct {
 	LoadedAddresses      *LoadedAddressesPayload    `json:"loadedAddresses"`
 	ReturnData           *ReturnDataPayload         `json:"returnData,omitempty"`
 	ComputeUnitsConsumed uint64                     `json:"computeUnitsConsumed"`
+
+	// simple leaves out what transactionDetails "accounts" does not carry.
+	simple, showRewards bool
+}
+
+func (meta historyTransactionMeta) MarshalJSON() ([]byte, error) {
+	if !meta.simple {
+		type plain historyTransactionMeta
+		return json.Marshal(plain(meta))
+	}
+	out := struct {
+		Error             json.RawMessage            `json:"err"`
+		Status            map[string]json.RawMessage `json:"status"`
+		Fee               uint64                     `json:"fee"`
+		PreBalances       []uint64                   `json:"preBalances"`
+		PostBalances      []uint64                   `json:"postBalances"`
+		PreTokenBalances  []TokenBalancePayload      `json:"preTokenBalances"`
+		PostTokenBalances []TokenBalancePayload      `json:"postTokenBalances"`
+		Rewards           *[]json.RawMessage         `json:"rewards,omitempty"`
+	}{meta.Error, meta.Status, meta.Fee, meta.PreBalances, meta.PostBalances, meta.PreTokenBalances, meta.PostTokenBalances, nil}
+	if meta.showRewards {
+		out.Rewards = &meta.Rewards
+	}
+	return json.Marshal(out)
 }
 
 type historyRawTransaction struct {

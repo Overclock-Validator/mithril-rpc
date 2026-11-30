@@ -307,6 +307,8 @@ func TestGetBlockAnswersByReplay(t *testing.T) {
 
 	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[16]`)
 	require.Contains(t, body, "error")
-	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15,{"transactionDetails":"accounts"}]`)
-	require.Contains(t, body, "error")
+	body = getBlockHistoryHTTPCall(t, endpoint, "getBlock", `[15,{"transactionDetails":"accounts","maxSupportedTransactionVersion":0}]`)
+	require.NotContains(t, body, "error")
+	require.Contains(t, string(body["result"]), `"source":"transaction"`)
+	require.NotContains(t, string(body["result"]), "innerInstructions")
 }
