@@ -489,6 +489,24 @@ func (s *Store) BlockSlots(ctx context.Context, from, to uint64) (slots []uint64
 		if err != nil {
 			return nil, false, err
 		}
+		// A fold ends at a block, so a file that does not end at its chunk
+		// record's slot lacks the last one.
+		n := len(d.Slots)
+		if n == 0 || d.Top == nil || d.Top.Slot != d.Slots[n-1].Slot {
+			return nil, false, nil
+		}
+		if first := d.Slots[0]; i == 0 && from < first.Slot {
+			prev, err := s.BankAt(first.Parent)
+			if errors.Is(err, ErrNoBank) {
+				return nil, false, nil
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			if prev.Slot >= first.Slot || first.BlockHeight != prev.BlockHeight+1 {
+				return nil, false, nil
+			}
+		}
 		for k, r := range d.Slots {
 			if (i > 0 || k > 0) && r.BlockHeight != last+1 {
 				return nil, false, nil // a block between them is not recorded

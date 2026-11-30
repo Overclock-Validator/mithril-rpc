@@ -57,7 +57,10 @@ func TestBlockSlots(t *testing.T) {
 	fold(251, 260, 255)
 	_, complete = list(241, 260)
 	require.False(t, complete, "heights are not consecutive")
-	got, complete = list(251, 260)
+	// The record before 255 is three heights lower: 251 to 254 may hold a block.
+	_, complete = list(251, 260)
+	require.False(t, complete)
+	got, complete = list(255, 260)
 	require.True(t, complete)
 	require.Equal(t, []uint64{255}, got)
 }
