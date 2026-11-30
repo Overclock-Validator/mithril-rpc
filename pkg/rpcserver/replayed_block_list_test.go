@@ -27,6 +27,8 @@ func (f *listingReplayer) FoldedBlocks(_ context.Context, from, to uint64) ([]ui
 	return out, nil
 }
 
+func (f *listingReplayer) FoldedThrough() (uint64, bool) { return 10, true }
+
 func (f *listingReplayer) FirstHeldBlock(context.Context) (uint64, bool, error) { return 5, true, nil }
 
 // A node without stored block history lists the folded blocks and, after
@@ -59,8 +61,14 @@ func TestBlocksAreListedFromReplayAndTail(t *testing.T) {
 		require.NoError(t, err, "%v", tc)
 		require.Equal(t, tc.want, got, "%v", tc)
 	}
+	// No finalized bank yet, as on a node just started: the folded blocks.
+	fresh := &RpcServer{transactionReplayer: lister}
+	folded, tip, err := fresh.replayedBlocks(context.Background(), lister, 4, 99, blocksConfig{})
+	require.NoError(t, err)
+	require.EqualValues(t, 10, tip)
+	require.Equal(t, []uint64{5, 7, 10}, folded)
 	// Older than the records: an error, not an empty list.
-	_, err := list(1, 5)
+	_, err = list(1, 5)
 	var unavailable *BlockNotAvailableError
 	require.ErrorAs(t, err, &unavailable)
 
@@ -101,7 +109,7 @@ func TestTransactionAccountsOnly(t *testing.T) {
 			{key(1).String(), true, true, "transaction"},
 			{key(2).String(), false, true, "transaction"},
 			{key(3).String(), false, false, "transaction"}, // called as a program
-			{solana.SysVarClockPubkey.String(), !v0, false, "transaction"},
+			{solana.SysVarClockPubkey.String(), false, false, "transaction"},
 			{key(5).String(), false, false, "transaction"},
 		}
 		if v0 {

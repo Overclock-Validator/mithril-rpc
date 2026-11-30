@@ -380,3 +380,36 @@ func TestTransactionTokenPartialGroup(t *testing.T) {
 		}
 	}
 }
+
+// Two captured transactions in one partial group: the first closes a mint,
+// then an uncaptured one opens it again with other decimals before the second.
+func TestTransactionTokenPartialGroupTwoCaptured(t *testing.T) {
+	payer, key, other, mintKey := solana.PublicKey{1}, solana.PublicKey{3}, solana.PublicKey{5}, solana.PublicKey{4}
+	ctx := tokenCaptureContext(t, tokenCaptureMint(mintKey, solana.Token2022ProgramID, 6, 82))
+	closes, uses := tokenCaptureTransaction(payer, key, mintKey), tokenCaptureTransaction(payer, other)
+	group, err := prepareTransactionTokenGroup(ctx, []*solana.Transaction{closes, uses})
+	require.NoError(t, err)
+	group.partial = true
+	snapshot := func(tx *solana.Transaction) transactionTokenSnapshot {
+		s, err := captureTransactionTokenSnapshot(ctx, tx)
+		require.NoError(t, err)
+		require.NoError(t, s.readMints(ctx))
+		return s
+	}
+	preClose := snapshot(closes)
+	require.NoError(t, ctx.SetAccount(mintKey, &accounts.Account{Key: mintKey}))
+	postClose := snapshot(closes)
+	require.NoError(t, ctx.SetAccount(mintKey, tokenCaptureMint(mintKey, solana.Token2022ProgramID, 9, 82)))
+	require.NoError(t, ctx.SetAccount(other, tokenCaptureAccount(other, mintKey, solana.Token2022ProgramID, 5, 165)))
+	preUse := snapshot(uses)
+	postUse := snapshot(uses)
+
+	_, _, err = group.resolve(preClose, postClose)
+	require.NoError(t, err)
+	require.False(t, group.mints[mintKey].Valid)
+	before, after, err := group.resolve(preUse, postUse)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.Equal(t, uint8(9), before[0].Decimals)
+	require.Equal(t, before, after)
+}

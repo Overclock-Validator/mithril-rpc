@@ -20,8 +20,8 @@ type parsedAccountEntry struct {
 
 // transactionAccountsOnly turns a transaction rendered as json into the form
 // of transactionDetails "accounts": its signatures, its account list with the
-// looked-up ones, and balances without instructions or logs. As in Agave,
-// reserved accounts count as read-only except in a legacy transaction.
+// looked-up ones, and balances without instructions or logs. As in Agave's
+// parse_accounts.rs, an account that is ever reserved counts as read-only.
 func transactionAccountsOnly(transaction *historyTransactionResponse, showRewards bool) {
 	raw, ok := transaction.Transaction.(historyRawTransaction)
 	if !ok {
@@ -29,7 +29,6 @@ func transactionAccountsOnly(transaction *historyTransactionResponse, showReward
 	}
 	message := raw.Message
 	header, static := message.Header, message.AccountKeys
-	legacy := message.AddressTableLookups == nil && message.TransactionConfig == nil
 	var writableLookups, readonlyLookups []string
 	if loaded := transaction.Meta.LoadedAddresses; loaded != nil {
 		writableLookups, readonlyLookups = loaded.Writable, loaded.Readonly
@@ -47,7 +46,7 @@ func transactionAccountsOnly(transaction *historyTransactionResponse, showReward
 		hasLoader = hasLoader || key == loader
 	}
 	writable := func(i int, key solana.PublicKey, requested bool) bool {
-		return requested && (!called[i] || hasLoader) && (legacy || !everReserved(key))
+		return requested && (!called[i] || hasLoader) && !everReserved(key)
 	}
 	signers := int(header.NumRequiredSignatures)
 	out := accountsListTransaction{Signatures: raw.Signatures, AccountKeys: make([]parsedAccountEntry, 0, len(static)+len(writableLookups)+len(readonlyLookups))}

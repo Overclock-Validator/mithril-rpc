@@ -56,7 +56,11 @@ type transactionTokenGroup struct {
 	partial bool
 }
 
-// readMints adds to snapshot the mints its token accounts name and tx does not.
+// readMints adds to snapshot the mints its token accounts name. It reads live
+// accounts on a worker, unlike the group's own hydration, and that is sound: a
+// token account names a mint initialized before it, so whoever made the mint
+// is ordered before every transaction holding the account, and a mint's
+// decimals do not change. It reads only, and only for a partial group.
 func (snapshot *transactionTokenSnapshot) readMints(slotCtx *sealevel.SlotCtx) error {
 	for _, fact := range snapshot.Balances {
 		if _, ok := snapshot.Read[fact.Mint]; ok {

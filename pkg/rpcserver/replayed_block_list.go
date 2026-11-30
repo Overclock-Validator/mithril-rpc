@@ -16,6 +16,8 @@ import (
 type blockLister interface {
 	FoldedBlocks(ctx context.Context, from, to uint64) ([]uint64, error)
 	FirstHeldBlock(ctx context.Context) (uint64, bool, error)
+	// FoldedThrough is the last slot account history covers.
+	FoldedThrough() (uint64, bool)
 }
 
 func (server *RpcServer) replayedBlockLister() blockLister {
@@ -29,8 +31,11 @@ func (server *RpcServer) replayedBlockLister() blockLister {
 // unfoldedBlocks lists the finalized blocks that are not folded yet, oldest
 // first. covered is the slot they start after: every block above it, up to
 // the finalized tip, is listed.
-func (server *RpcServer) unfoldedBlocks(ctx context.Context) (slots []uint64, covered, tip uint64, err error) {
-	answered, err := server.readFinalizedTail(ctx, func(r *bankview.Read) error {
+//
+// On a node that has published no finalized bank yet, folded blocks are all
+// there is.
+func (server *RpcServer) unfoldedBlocks(ctx context.Context, lister blockLister) (slots []uint64, covered, tip uint64, err error) {
+	err = server.bankViews.Do(ctx, bankview.Finalized, 0, func(r *bankview.Read) error {
 		slots, tip, covered = nil, r.View.Slot, r.DurableSlot()
 		for at := r.View; at.Slot > covered; {
 			slots = append(slots, at.Slot)
@@ -46,8 +51,10 @@ func (server *RpcServer) unfoldedBlocks(ctx context.Context) (slots []uint64, co
 		}
 		return nil
 	})
-	if err == nil && !answered {
-		err = errTailReadChanged
+	if errors.Is(err, bankview.ErrNotReady) {
+		if through, ok := lister.FoldedThrough(); ok {
+			return nil, through, through, nil
+		}
 	}
 	for i, j := 0, len(slots)-1; i < j; i, j = i+1, j-1 {
 		slots[i], slots[j] = slots[j], slots[i]
@@ -60,7 +67,7 @@ func (server *RpcServer) unfoldedBlocks(ctx context.Context) (slots []uint64, co
 func (server *RpcServer) replayedBlocks(ctx context.Context, lister blockLister, start, last uint64, config blocksConfig) ([]uint64, uint64, error) {
 	// The tail before account history: a block folded in between is then in
 	// both, and is dropped from the tail's part by covered.
-	tail, covered, tip, err := server.unfoldedBlocks(ctx)
+	tail, covered, tip, err := server.unfoldedBlocks(ctx, lister)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, 0, ctxErr

@@ -49,6 +49,8 @@ var (
 type CheckpointQuerier struct {
 	DB        *accountsdb.AccountsDb
 	Persisted *state.MithrilState
+	firstHeld firstHeld
+
 	// ShredDir holds the spooled shred files of the slots to replay.
 	ShredDir string
 	// BlockDir, when set, holds the shred files of slots the spool has
