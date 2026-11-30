@@ -89,6 +89,17 @@ func (q *CheckpointQuerier) ready() error {
 	return nil
 }
 
+// readyAt is ready for a question about slot. A slot whose fold is published
+// but not committed has left the unfolded tail and is not readable as folded
+// for a moment: it is waited for, so that a block the node holds is never
+// answered as not available.
+func (q *CheckpointQuerier) readyAt(ctx context.Context, slot uint64) error {
+	if err := q.ready(); err != nil {
+		return err
+	}
+	return q.DB.AwaitFold(ctx, slot)
+}
+
 // folded reports whether the node folded a block at slot: nil when it did,
 // ErrNoBlockAtSlot when the folds cover the slot and hold no block there,
 // and ErrSlotNotCheckpointed when no fold this node keeps covers it.
@@ -163,7 +174,7 @@ func (q *CheckpointQuerier) BlockHeaderOnly(ctx context.Context, slot uint64) (*
 }
 
 func (q *CheckpointQuerier) blockHeader(ctx context.Context, slot uint64, signatures bool) (*BlockReplay, error) {
-	if err := q.ready(); err != nil {
+	if err := q.readyAt(ctx, slot); err != nil {
 		return nil, err
 	}
 	start := time.Now()
@@ -249,7 +260,7 @@ func (q *CheckpointQuerier) headerFromHistory(ctx context.Context, slot uint64, 
 // ReplayBlock executes the folded block at slot again and returns what every
 // transaction of it did, with the block's rewards.
 func (q *CheckpointQuerier) ReplayBlock(ctx context.Context, slot uint64) (*BlockReplay, error) {
-	if err := q.ready(); err != nil {
+	if err := q.readyAt(ctx, slot); err != nil {
 		return nil, err
 	}
 	start := time.Now()

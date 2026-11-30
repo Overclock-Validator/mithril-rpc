@@ -120,7 +120,7 @@ func (q *CheckpointQuerier) inspectable(ctx context.Context, slot uint64) (*hist
 
 // BlockDependencies describes the folded block at slot without executing it.
 func (q *CheckpointQuerier) BlockDependencies(ctx context.Context, slot uint64) (*BlockDependencies, error) {
-	if err := q.ready(); err != nil {
+	if err := q.readyAt(ctx, slot); err != nil {
 		return nil, err
 	}
 	start := time.Now()
@@ -179,7 +179,7 @@ func (q *CheckpointQuerier) BlockDependencies(ctx context.Context, slot uint64) 
 // returns what it did. maxData, when above zero, also returns the data of
 // each account the transaction changed that is no larger than that.
 func (q *CheckpointQuerier) ReplayBlockTransaction(ctx context.Context, slot uint64, index int, maxData int) (*TransactionReplay, error) {
-	if err := q.ready(); err != nil {
+	if err := q.readyAt(ctx, slot); err != nil {
 		return nil, err
 	}
 	start := time.Now()

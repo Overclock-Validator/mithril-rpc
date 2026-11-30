@@ -498,3 +498,33 @@ func TestTailBlockStopsReadingOnceTheStateChanged(t *testing.T) {
 	require.NoError(t, before)
 	require.ErrorIs(t, after, errTailReadChanged)
 }
+
+// A tail read that a fold outlasts is tried again, a bounded number of times;
+// only then does the caller go on to account history.
+func TestFinalizedTailReadIsTriedAgain(t *testing.T) {
+	b, _ := newTailBank(t)
+	read := func(ctx context.Context, failures int) (calls int, answered bool, err error) {
+		answered, err = b.server.readFinalizedTail(ctx, func(*bankview.Read) error {
+			if calls++; calls <= failures {
+				return bankview.ErrInconsistent
+			}
+			return nil
+		})
+		return calls, answered, err
+	}
+	calls, answered, err := read(context.Background(), tailReadRounds-1)
+	require.NoError(t, err)
+	require.True(t, answered)
+	require.Equal(t, tailReadRounds, calls)
+
+	calls, answered, err = read(context.Background(), tailReadRounds)
+	require.NoError(t, err)
+	require.False(t, answered)
+	require.Equal(t, tailReadRounds, calls)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, answered, err = read(ctx, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, answered)
+}

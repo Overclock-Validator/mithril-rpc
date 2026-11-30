@@ -65,7 +65,7 @@ func (b *HistoryBank) GetAccountWithDataLimit(_ uint64, key solana.PublicKey, ma
 // ErrSlotNotCheckpointed for a slot not folded yet or outside the history
 // kept.
 func (q *CheckpointQuerier) BankAt(ctx context.Context, slot uint64) (*HistoryBank, error) {
-	if err := q.ready(); err != nil {
+	if err := q.readyAt(ctx, slot); err != nil {
 		return nil, err
 	}
 	start := time.Now()
