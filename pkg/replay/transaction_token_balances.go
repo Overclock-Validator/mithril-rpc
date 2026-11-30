@@ -40,8 +40,8 @@ type tokenMintState struct {
 type transactionTokenSnapshot struct {
 	Balances []transactionTokenFact
 	Mints    map[solana.PublicKey]tokenMintState
-	// Read holds the mints of Balances that the transaction does not name, as
-	// they stood for it. Only a partial group's snapshots have them.
+	// Read holds the mints of Balances as they stood for the transaction
+	// (readMints). Only a partial group's snapshots have them.
 	Read map[solana.PublicKey]tokenMintState
 }
 
@@ -56,11 +56,12 @@ type transactionTokenGroup struct {
 	partial bool
 }
 
-// readMints adds to snapshot the mints its token accounts name. It reads live
-// accounts on a worker, unlike the group's own hydration, and that is sound: a
-// token account names a mint initialized before it, so whoever made the mint
-// is ordered before every transaction holding the account, and a mint's
-// decimals do not change. It reads only, and only for a partial group.
+// readMints adds to snapshot the mints its token accounts name, as they stand
+// on this worker. While an account holds a balance its mint cannot be closed,
+// so that read is exact. A Token-2022 mint with no supply can be closed and
+// opened again with other decimals, and a transaction that does not name the
+// mint is not ordered against that: for an empty account the read can then see
+// the mint on either side of the change. Only a partial group needs it.
 func (snapshot *transactionTokenSnapshot) readMints(slotCtx *sealevel.SlotCtx) error {
 	for _, fact := range snapshot.Balances {
 		if _, ok := snapshot.Read[fact.Mint]; ok {
@@ -157,26 +158,24 @@ func (group *transactionTokenGroup) resolve(pre, post transactionTokenSnapshot) 
 		if _, ok := post.Mints[key]; !ok {
 			return nil, nil, errors.New("token snapshots have different writable keys")
 		}
-		if group.partial {
-			group.mints[key] = state
-		} else if current, ok := group.mints[key]; !ok || current != state {
+		if current, ok := group.mints[key]; !group.partial && (!ok || current != state) {
 			return nil, nil, fmt.Errorf("token mint state is out of order for %s", key)
 		}
 	}
-	for _, read := range []map[solana.PublicKey]tokenMintState{pre.Read, post.Read} {
-		for key, state := range read {
-			// The group's own view is ordered; a read is not, and fills in only
-			// a mint the group did not know as one.
-			if !group.mints[key].Valid {
-				group.mints[key] = state
-			}
-		}
+	// In a partial group the group's own view can be older than either side.
+	var before, after []map[solana.PublicKey]tokenMintState
+	if group.partial {
+		before = append(before, pre.Mints, pre.Read)
 	}
-	preBalances, err := group.resolveBalances(pre.Balances, nil)
+	after = append(after, post.Mints)
+	if group.partial {
+		after = append(after, post.Read)
+	}
+	preBalances, err := group.resolveBalances(pre.Balances, before...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve pre-token balances: %w", err)
 	}
-	postBalances, err := group.resolveBalances(post.Balances, post.Mints)
+	postBalances, err := group.resolveBalances(post.Balances, after...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve post-token balances: %w", err)
 	}
@@ -186,10 +185,18 @@ func (group *transactionTokenGroup) resolve(pre, post transactionTokenSnapshot) 
 	return preBalances, postBalances, nil
 }
 
-func (group *transactionTokenGroup) resolveBalances(facts []transactionTokenFact, updates map[solana.PublicKey]tokenMintState) ([]transactionTokenBalance, error) {
+// resolveBalances takes a mint from the first of known that has it, and from
+// the group when none does.
+func (group *transactionTokenGroup) resolveBalances(facts []transactionTokenFact, known ...map[solana.PublicKey]tokenMintState) ([]transactionTokenBalance, error) {
 	balances := make([]transactionTokenBalance, 0, len(facts))
 	for _, fact := range facts {
-		mint, ok := updates[fact.Mint]
+		var mint tokenMintState
+		ok := false
+		for _, mints := range known {
+			if mint, ok = mints[fact.Mint]; ok {
+				break
+			}
+		}
 		if !ok {
 			mint, ok = group.mints[fact.Mint]
 		}
