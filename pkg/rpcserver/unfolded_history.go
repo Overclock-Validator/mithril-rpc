@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Overclock-Validator/mithril/pkg/accounts"
 	"github.com/Overclock-Validator/mithril/pkg/accountsdb"
@@ -392,12 +393,29 @@ func (server *RpcServer) readFinalizedTailStrict(ctx context.Context, fn func(*b
 // behind is then from a read that was not valid and must be dropped, and the
 // caller asks account history instead.
 func (server *RpcServer) readFinalizedTail(ctx context.Context, fn func(*bankview.Read) error) (answered bool, err error) {
-	err = server.bankViews.Do(ctx, bankview.Finalized, 0, fn)
+	for round := 1; ; round++ {
+		err = server.bankViews.Do(ctx, bankview.Finalized, 0, fn)
+		if !errors.Is(err, bankview.ErrInconsistent) || round == tailReadRounds {
+			break
+		}
+		// A fold or fork switch outlasted Do's few milliseconds of
+		// attempts. A block still in the tail is in no other place.
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(tailReadPause):
+		}
+	}
 	if errors.Is(err, bankview.ErrNotReady) || errors.Is(err, bankview.ErrInconsistent) {
 		return false, nil
 	}
 	return err == nil, err
 }
+
+const (
+	tailReadRounds = 3
+	tailReadPause  = 20 * time.Millisecond
+)
 
 // clockTimeAtSlot is the block time in a Clock account written at slot, nil
 // when the account is not that slot's clock.

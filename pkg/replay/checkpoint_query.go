@@ -244,8 +244,8 @@ type TransactionReplay struct {
 // ReplayTransaction replays up to the transaction's block and returns what it
 // did there.
 func (q *CheckpointQuerier) ReplayTransaction(ctx context.Context, slot uint64, signature solana.Signature) (*TransactionReplay, error) {
-	if q == nil || q.DB == nil || q.Persisted == nil || q.ShredDir == "" || q.Workers < 1 {
-		return nil, errors.New("checkpoint query needs a store, the node's persisted state, a shred directory and workers")
+	if err := q.readyAt(ctx, slot); err != nil {
+		return nil, err
 	}
 	start := time.Now()
 	if err := q.takeTurn(ctx); err != nil {

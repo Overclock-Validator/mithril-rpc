@@ -32,16 +32,16 @@ type blockRewardResponse struct {
 }
 
 func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.RawParams) (uint64, error) {
-	rpcServer.historyRecoveryMu.RLock()
-	defer rpcServer.historyRecoveryMu.RUnlock()
-	if rpcServer.historyRecoveryPending {
-		return 0, errors.New("RPC history is unavailable during account recovery")
-	}
 	if err := requireNoParams(p, "minimumLedgerSlot"); err != nil {
 		return 0, err
 	}
 	if lister := rpcServer.replayedBlockLister(); lister != nil {
-		return firstReplayedBlock(ctx, lister)
+		return rpcServer.firstReplayedBlock(ctx, lister)
+	}
+	rpcServer.historyRecoveryMu.RLock()
+	defer rpcServer.historyRecoveryMu.RUnlock()
+	if rpcServer.historyRecoveryPending {
+		return 0, errHistoryRecovering
 	}
 	if rpcServer.blockHistory == nil {
 		return 0, errors.New("node has no retained block history")
@@ -50,16 +50,16 @@ func (rpcServer *RpcServer) MinimumLedgerSlot(ctx context.Context, p jsonrpc.Raw
 }
 
 func (rpcServer *RpcServer) GetFirstAvailableBlock(ctx context.Context, p jsonrpc.RawParams) (uint64, error) {
-	rpcServer.historyRecoveryMu.RLock()
-	defer rpcServer.historyRecoveryMu.RUnlock()
-	if rpcServer.historyRecoveryPending {
-		return 0, errors.New("RPC history is unavailable during account recovery")
-	}
 	if err := requireNoParams(p, "getFirstAvailableBlock"); err != nil {
 		return 0, err
 	}
 	if lister := rpcServer.replayedBlockLister(); lister != nil {
-		return firstReplayedBlock(ctx, lister)
+		return rpcServer.firstReplayedBlock(ctx, lister)
+	}
+	rpcServer.historyRecoveryMu.RLock()
+	defer rpcServer.historyRecoveryMu.RUnlock()
+	if rpcServer.historyRecoveryPending {
+		return 0, errHistoryRecovering
 	}
 	if rpcServer.blockHistory == nil {
 		return 0, errors.New("node has no retained block history")
