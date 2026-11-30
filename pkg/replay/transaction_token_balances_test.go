@@ -339,3 +339,44 @@ func TestTransactionTokenFiltersAndResolvedLookups(t *testing.T) {
 	_, ok := snapshot.Mints[key]
 	require.True(t, ok, "ALT writable keys must carry invalidation state")
 }
+
+// When only some of a group's transactions are captured, a token account and
+// a mint that an uncaptured one creates are unknown when the group starts. The
+// captured transaction's balances must not depend on that.
+func TestTransactionTokenPartialGroup(t *testing.T) {
+	payer, key, mintKey := solana.PublicKey{1}, solana.PublicKey{3}, solana.PublicKey{4}
+	mint := tokenCaptureMint(mintKey, solana.TokenProgramID, 6, 82)
+	for _, mintExists := range []bool{true, false} {
+		for _, named := range []bool{false, true} { // whether the captured transaction names the mint
+			ctx := tokenCaptureContext(t)
+			if mintExists {
+				ctx = tokenCaptureContext(t, mint)
+			}
+			tx := tokenCaptureTransaction(payer, key)
+			if named {
+				tx = tokenCaptureTransaction(payer, key, mintKey)
+			}
+			group, err := prepareTransactionTokenGroup(ctx, []*solana.Transaction{tx})
+			require.NoError(t, err)
+			group.partial = true
+			// The uncaptured transaction.
+			require.NoError(t, ctx.SetAccount(mintKey, mint))
+			require.NoError(t, ctx.SetAccount(key, tokenCaptureAccount(key, mintKey, solana.TokenProgramID, 5, 165)))
+
+			pre, err := captureTransactionTokenSnapshot(ctx, tx)
+			require.NoError(t, err)
+			require.NoError(t, pre.readMints(ctx))
+			// The captured one closes the account.
+			require.NoError(t, ctx.SetAccount(key, &accounts.Account{Key: key}))
+			post, err := captureTransactionTokenSnapshot(ctx, tx)
+			require.NoError(t, err)
+			require.NoError(t, post.readMints(ctx))
+			before, after, err := group.resolve(pre, post)
+			require.NoError(t, err, "mint exists %v named %v", mintExists, named)
+			require.Len(t, before, 1)
+			require.Equal(t, uint8(6), before[0].Decimals)
+			require.Equal(t, uint64(5), before[0].Amount)
+			require.Empty(t, after)
+		}
+	}
+}

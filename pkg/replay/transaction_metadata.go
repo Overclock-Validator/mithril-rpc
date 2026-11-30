@@ -41,6 +41,8 @@ type transactionMetadataCapture struct {
 	Record *transactionMetadata
 	Err    error
 	budget *metadataBudget
+	// readMints: the group is partial (transactionTokenGroup).
+	readMints bool
 }
 
 func prepareTransactionMetadata(slotCtx *sealevel.SlotCtx, tx *solana.Transaction, budget *metadataBudget) (*transactionMetadata, error) {

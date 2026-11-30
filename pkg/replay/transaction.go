@@ -825,6 +825,11 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 	var metadata *transactionMetadata
 	if capture != nil {
 		metadata, capture.Err = prepareTransactionMetadata(slotCtx, tx, capture.budget)
+		if capture.Err == nil && capture.readMints {
+			if capture.Err = metadata.preTokens.readMints(slotCtx); capture.Err != nil {
+				metadata = nil
+			}
+		}
 	}
 
 	// Execute via pure function
@@ -866,6 +871,9 @@ func processTransactionWithResult(slotCtx *sealevel.SlotCtx, sigverifyWg *sync.W
 				return
 			}
 			capture.Err = metadata.finish(slotCtx, tx, output, feeInfo.TotalFee, capture.budget)
+			if capture.Err == nil && capture.readMints {
+				capture.Err = metadata.postTokens.readMints(slotCtx)
+			}
 			if capture.Err == nil {
 				capture.Record = metadata
 			}

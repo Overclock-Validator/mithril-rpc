@@ -40,6 +40,9 @@ type tokenMintState struct {
 type transactionTokenSnapshot struct {
 	Balances []transactionTokenFact
 	Mints    map[solana.PublicKey]tokenMintState
+	// Read holds the mints of Balances that the transaction does not name, as
+	// they stood for it. Only a partial group's snapshots have them.
+	Read map[solana.PublicKey]tokenMintState
 }
 
 // transactionTokenGroup is hydrated while execution is quiescent. Workers do not
@@ -47,6 +50,28 @@ type transactionTokenSnapshot struct {
 // order. A new group reads the current overlay, including earlier group commits.
 type transactionTokenGroup struct {
 	mints map[solana.PublicKey]tokenMintState
+	// partial: transactions of the group that are not captured also run, so
+	// mints can change, and token accounts appear, without a snapshot saying
+	// so. Each snapshot then speaks for itself.
+	partial bool
+}
+
+// readMints adds to snapshot the mints its token accounts name and tx does not.
+func (snapshot *transactionTokenSnapshot) readMints(slotCtx *sealevel.SlotCtx) error {
+	for _, fact := range snapshot.Balances {
+		if _, ok := snapshot.Read[fact.Mint]; ok {
+			continue
+		}
+		account, err := transactionMetadataAccount(slotCtx, fact.Mint, nil)
+		if err != nil {
+			return fmt.Errorf("read token mint %s: %w", fact.Mint, err)
+		}
+		if snapshot.Read == nil {
+			snapshot.Read = make(map[solana.PublicKey]tokenMintState)
+		}
+		snapshot.Read[fact.Mint] = decodeTokenMint(account)
+	}
+	return nil
 }
 
 func prepareTransactionTokenGroup(slotCtx *sealevel.SlotCtx, txs []*solana.Transaction) (*transactionTokenGroup, error) {
@@ -128,8 +153,19 @@ func (group *transactionTokenGroup) resolve(pre, post transactionTokenSnapshot) 
 		if _, ok := post.Mints[key]; !ok {
 			return nil, nil, errors.New("token snapshots have different writable keys")
 		}
-		if current, ok := group.mints[key]; !ok || current != state {
+		if group.partial {
+			group.mints[key] = state
+		} else if current, ok := group.mints[key]; !ok || current != state {
 			return nil, nil, fmt.Errorf("token mint state is out of order for %s", key)
+		}
+	}
+	for _, read := range []map[solana.PublicKey]tokenMintState{pre.Read, post.Read} {
+		for key, state := range read {
+			// The group's own view is ordered; a read is not, and fills in only
+			// a mint the group did not know as one.
+			if !group.mints[key].Valid {
+				group.mints[key] = state
+			}
 		}
 	}
 	preBalances, err := group.resolveBalances(pre.Balances, nil)
