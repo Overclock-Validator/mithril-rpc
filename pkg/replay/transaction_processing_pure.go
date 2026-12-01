@@ -379,6 +379,7 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 		execCtx.SpeculativeCancel = input.SpeculativeCancel
 	}
 	execCtx.PrivateParameters = input.PrivateParameters || input.IsSimulation
+	execCtx.TransactionContext.Accounts.NoPooledBuffers = slotCtx.PrivateReplay || input.IsSimulation
 	execCtx.PrivatePrograms = input.PrivatePrograms
 	execCtx.SkipTimingMetrics = input.SkipTimingMetrics
 	execCtx.TimingRecorder = input.TimingRecorder

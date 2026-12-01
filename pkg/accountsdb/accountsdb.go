@@ -34,9 +34,6 @@ type AccountsDb struct {
 	VoteAcctCache    *WeightedCache[solana.PublicKey, *accounts.Account]
 	CommonAcctsCache *commonAccountCache
 	ProgramCache     *WeightedCache[solana.PublicKey, *ProgramCacheEntry]
-	// Otter permits concurrent ordinary operations but not Clear. Rewind takes
-	// the write side; hot-path program cache operations take the read side.
-	programCacheMu sync.RWMutex
 
 	// Coherent, process-local derived views of committed account state.
 	accountStateMu        sync.Mutex
@@ -343,8 +340,6 @@ func (accountsDb *AccountsDb) MaybeGetProgramFromCache(pubkey solana.PublicKey) 
 	if accountsDb == nil {
 		return nil, false
 	}
-	accountsDb.programCacheMu.RLock()
-	defer accountsDb.programCacheMu.RUnlock()
 	return accountsDb.ProgramCache.Get(pubkey)
 }
 
@@ -354,28 +349,20 @@ func (accountsDb *AccountsDb) ProgramCached(pubkey solana.PublicKey) bool {
 	if accountsDb == nil {
 		return false
 	}
-	accountsDb.programCacheMu.RLock()
-	defer accountsDb.programCacheMu.RUnlock()
 	return accountsDb.ProgramCache.Has(pubkey)
 }
 
 func (accountsDb *AccountsDb) AddProgramToCache(pubkey solana.PublicKey, programEntry *ProgramCacheEntry) {
-	accountsDb.programCacheMu.RLock()
-	defer accountsDb.programCacheMu.RUnlock()
 	accountsDb.ProgramCache.Set(pubkey, programEntry)
 }
 
 // AddProgramToCacheIfAbsent caches the program only when the cache holds no
 // entry for it, in one step, and reports whether it did.
 func (accountsDb *AccountsDb) AddProgramToCacheIfAbsent(pubkey solana.PublicKey, programEntry *ProgramCacheEntry) bool {
-	accountsDb.programCacheMu.RLock()
-	defer accountsDb.programCacheMu.RUnlock()
 	return accountsDb.ProgramCache.SetIfAbsent(pubkey, programEntry)
 }
 
 func (accountsDb *AccountsDb) RemoveProgramFromCache(pubkey solana.PublicKey) {
-	accountsDb.programCacheMu.RLock()
-	defer accountsDb.programCacheMu.RUnlock()
 	accountsDb.ProgramCache.Delete(pubkey)
 }
 
@@ -609,16 +596,28 @@ func (accountsDb *AccountsDb) cacheBatchReadAccount(
 	if expectedEpoch != accountsDb.readCacheEpoch || accountsDb.pendingFoldContainsLocked(pubkey) {
 		return batchCacheEpochRejected, waitNanoseconds
 	}
-	if solana.PublicKeyFromBytes(acct.Owner[:]) == addresses.VoteProgramAddr {
+	return accountsDb.cacheBatchReadAccountLocked(pubkey, acct, admitCommon, expectedEpoch), waitNanoseconds
+}
+
+func (accountsDb *AccountsDb) cacheBatchReadAccountLocked(
+	pubkey solana.PublicKey,
+	acct *accounts.Account,
+	admitCommon bool,
+	expectedEpoch uint64,
+) batchCacheAdmission {
+	if expectedEpoch != accountsDb.readCacheEpoch || accountsDb.pendingFoldContainsLocked(pubkey) {
+		return batchCacheEpochRejected
+	}
+	if acct.Owner == [32]byte(addresses.VoteProgramAddr) {
 		if accountsDb.VoteAcctCache.Set(pubkey, acct) {
-			return batchCacheVote, waitNanoseconds
+			return batchCacheVote
 		}
-		return batchCacheVoteSkipped, waitNanoseconds
+		return batchCacheVoteSkipped
 	}
 	if admitCommon && accountsDb.CommonAcctsCache.Set(pubkey, acct) {
-		return batchCacheCommon, waitNanoseconds
+		return batchCacheCommon
 	}
-	return batchCacheCommonSkipped, waitNanoseconds
+	return batchCacheCommonSkipped
 }
 
 func (accountsDb *AccountsDb) pendingFoldContainsLocked(pubkey solana.PublicKey) bool {
@@ -710,9 +709,7 @@ func (accountsDb *AccountsDb) resetReadCachesLocked() {
 	clear(accountsDb.batchAbsent)
 	accountsDb.CommonAcctsCache.Clear()
 	accountsDb.VoteAcctCache.Clear()
-	accountsDb.programCacheMu.Lock()
 	accountsDb.ProgramCache.Clear()
-	accountsDb.programCacheMu.Unlock()
 	accountsDb.commonAdmission = newCommonCacheAdmission()
 }
 

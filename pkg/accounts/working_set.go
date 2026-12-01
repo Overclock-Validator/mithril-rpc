@@ -1,6 +1,8 @@
 package accounts
 
 import (
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -8,19 +10,29 @@ import (
 	"github.com/gagliardetto/solana-go"
 )
 
+const (
+	workingSetFlatShards      = 16
+	workingSetParallelMinKeys = 128
+	workingSetAddMaxWorkers   = 8
+)
+
+func workingSetShardIndex(key [32]byte) int {
+	return int(key[0] >> 4)
+}
+
 // WorkingSet is the canonical timeline's mutable suffix: confirmed-but-unrooted
 // slot writes buffered in RAM over the durable rooted store. Reads hit the
-// flat map (newest unrooted value per key, O(1)); the per-slot undo journal
-// makes suffix eviction — the execute-on-receipt fork switch — O(evicted
-// writes) instead of a full rescan. Siblings are never materialized as state:
-// a switch unwinds this suffix and re-executes the certified block.
+// sharded flat map (newest unrooted value per key, O(1)); the per-slot undo
+// journal makes suffix eviction (the execute-on-receipt fork switch)
+// O(evicted writes) instead of a full rescan. Siblings are never materialized
+// as state: a switch unwinds this suffix and re-executes the certified block.
 type WorkingSet struct {
 	mu            sync.RWMutex
 	bySlot        map[uint64]*slotLayer
-	order         []uint64               // held slots, ascending
-	flat          map[[32]byte]flatEntry // newest unrooted value per key
-	retainedBytes uint64                 // account capacities plus estimated per-version bookkeeping
-	revision      uint64                 // changes under mu with every visible account-view mutation
+	order         []uint64                                     // held slots, ascending
+	flat          [workingSetFlatShards]map[[32]byte]flatEntry // newest unrooted value per key, sharded by key[0]>>4
+	retainedBytes uint64                                       // account capacities plus estimated per-version bookkeeping
+	revision      uint64                                       // changes under mu with every visible account-view mutation
 	// generation is odd while EvictFrom rewrites the suffix and even otherwise.
 	// Add and PromotePrefix leave it unchanged: they never alter the value a
 	// key had at an already held slot. Readers outside the lock use it as a
@@ -46,11 +58,14 @@ type slotLayer struct {
 	slot          uint64
 	writes        map[[32]byte]*Account
 	compacted     map[[32]byte]compactedVersion // versions kept as differences; disjoint from writes
+	unique        []*Account
+	shardAccts    [workingSetFlatShards][]*Account
+	merged        bool // true if addToHeldSlotLocked merged extra writes into this slot
 	retainedBytes uint64
-	// undo records, one per FIRST write of a key in this slot: what the flat
-	// entry pointed at before this slot overwrote it. Applying a suffix's
-	// undos newest-layer-first restores the flat map exactly.
-	undo []undoPtr
+	// undo records, partitioned by flat shard, one per FIRST write of a key in
+	// this slot: what the flat entry pointed at before this slot overwrote it.
+	// Applying a suffix's undos newest-layer-first restores the flat map exactly.
+	shardUndos [workingSetFlatShards][]undoPtr
 }
 
 // Include account structs, map entries and undo records as well as the backing
@@ -93,9 +108,79 @@ type undoPtr struct {
 // NewWorkingSet creates an empty suffix; reads compose Lookup over the durable
 // store externally (see pkg/replay).
 func NewWorkingSet() *WorkingSet {
-	return &WorkingSet{
+	w := &WorkingSet{
 		bySlot: make(map[uint64]*slotLayer),
-		flat:   make(map[[32]byte]flatEntry),
+	}
+	for s := range w.flat {
+		w.flat[s] = make(map[[32]byte]flatEntry)
+	}
+	return w
+}
+
+// PreparedSlotLayer holds the lock-free per-slot write map, shard partitions,
+// and byte count computed ahead of WorkingSet.AddPrepared so callers can
+// overlap map construction with bank hash calculation.
+type PreparedSlotLayer struct {
+	writes     map[[32]byte]*Account
+	unique     []*Account
+	shardAccts [workingSetFlatShards][]*Account
+	layerBytes uint64
+}
+
+// PrepareSlotLayer builds a slot's write map, per-shard account slices, and
+// retained-byte total without touching the WorkingSet. delta and its accounts
+// must remain immutable until AddPrepared finishes.
+func PrepareSlotLayer(delta []*Account) *PreparedSlotLayer {
+	writes := make(map[[32]byte]*Account, len(delta))
+	var layerBytes uint64
+	duplicates := false
+	for _, a := range delta {
+		if a == nil {
+			continue
+		}
+		key := [32]byte(a.Key)
+		if prev, exists := writes[key]; exists {
+			layerBytes -= RetainedAccountBytes(prev)
+			duplicates = true
+		}
+		writes[key] = a
+		layerBytes += RetainedAccountBytes(a)
+	}
+
+	unique := make([]*Account, 0, len(writes))
+	var shardCounts [workingSetFlatShards]int
+	for _, a := range delta {
+		if a == nil {
+			continue
+		}
+		key := [32]byte(a.Key)
+		if duplicates && writes[key] != a {
+			continue
+		}
+		unique = append(unique, a)
+		shardCounts[workingSetShardIndex(key)]++
+	}
+
+	var shardAccts [workingSetFlatShards][]*Account
+	if len(unique) > 0 {
+		backing := make([]*Account, len(unique))
+		off := 0
+		for s := range shardAccts {
+			n := shardCounts[s]
+			shardAccts[s] = backing[off : off : off+n]
+			off += n
+		}
+		for _, a := range unique {
+			s := workingSetShardIndex([32]byte(a.Key))
+			shardAccts[s] = append(shardAccts[s], a)
+		}
+	}
+
+	return &PreparedSlotLayer{
+		writes:     writes,
+		unique:     unique,
+		shardAccts: shardAccts,
+		layerBytes: layerBytes,
 	}
 }
 
@@ -103,42 +188,119 @@ func NewWorkingSet() *WorkingSet {
 // first-written key. Slots must arrive in ascending order (one confirmed
 // chain), so an added slot is always >= every held slot.
 func (w *WorkingSet) Add(slot uint64, delta []*Account) {
+	w.AddPrepared(slot, PrepareSlotLayer(delta))
+}
+
+// AddPrepared attaches a prebuilt PreparedSlotLayer to the working set under
+// the write lock, updating the 16 flat shards in parallel when worthwhile.
+func (w *WorkingSet) AddPrepared(slot uint64, prepared *PreparedSlotLayer) {
+	if prepared == nil {
+		prepared = PrepareSlotLayer(nil)
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.revision++
 
-	layer, ok := w.bySlot[slot]
-	if !ok {
-		layer = &slotLayer{slot: slot, writes: make(map[[32]byte]*Account, len(delta))}
-		w.bySlot[slot] = layer
-		w.order = append(w.order, slot)
+	layer, held := w.bySlot[slot]
+	if held {
+		w.addToHeldSlotLocked(layer, prepared.writes)
+		return
 	}
-	for _, a := range delta {
-		if a == nil {
-			continue
+	layer = &slotLayer{
+		slot:          slot,
+		writes:        prepared.writes,
+		unique:        prepared.unique,
+		shardAccts:    prepared.shardAccts,
+		retainedBytes: prepared.layerBytes,
+	}
+	w.bySlot[slot] = layer
+	w.order = append(w.order, slot)
+	w.retainedBytes += prepared.layerBytes
+
+	updateShard := func(s int) {
+		accts := layer.shardAccts[s]
+		if len(accts) == 0 {
+			return
 		}
-		key := [32]byte(a.Key)
-		if previous, exists := layer.writes[key]; exists {
-			cost := RetainedAccountBytes(previous)
-			layer.retainedBytes -= cost
-			w.retainedBytes -= cost
+		flat := w.flat[s]
+		undos := make([]undoPtr, 0, len(accts))
+		for _, a := range accts {
+			key := [32]byte(a.Key)
+			previous, inFlat := flat[key]
+			switch {
+			case !inFlat:
+				undos = append(undos, undoPtr{key: key})
+			case previous.slot != slot:
+				// First write of this key in this slot: journal what flat held.
+				undos = append(undos, undoPtr{key: key, prevSlot: previous.slot, existed: true})
+			}
+			// Newest wins. Guard on owner slot so an out-of-order add can never
+			// install an older value over a newer one.
+			if !inFlat || slot >= previous.slot {
+				flat[key] = flatEntry{slot: slot, acct: a}
+			}
 		}
+		layer.shardUndos[s] = undos
+	}
+
+	workers := min(workingSetAddMaxWorkers, runtime.GOMAXPROCS(0))
+	if len(prepared.unique) < workingSetParallelMinKeys || workers <= 1 {
+		for s := range workingSetFlatShards {
+			updateShard(s)
+		}
+		return
+	}
+
+	var nextShard atomic.Int32
+	run := func() {
+		for {
+			s := int(nextShard.Add(1)) - 1
+			if s >= workingSetFlatShards {
+				return
+			}
+			updateShard(s)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for range workers - 1 {
+		go func() {
+			defer wg.Done()
+			run()
+		}()
+	}
+	run()
+	wg.Wait()
+}
+
+// addToHeldSlotLocked merges further writes into a slot the working set
+// already holds.
+func (w *WorkingSet) addToHeldSlotLocked(layer *slotLayer, writes map[[32]byte]*Account) {
+	slot := layer.slot
+	layer.merged = true
+	for key, a := range writes {
+		s := workingSetShardIndex(key)
+		flat := w.flat[s]
+		previous, again := layer.writes[key]
 		cost := RetainedAccountBytes(a)
+		if again {
+			cost -= RetainedAccountBytes(previous) // may wrap; the sums below still come out right
+		}
 		layer.retainedBytes += cost
 		w.retainedBytes += cost
-		if _, again := layer.writes[key]; !again {
-			// First write of this key in this slot: journal what flat held.
-			if e, exists := w.flat[key]; exists && e.slot != slot {
-				layer.undo = append(layer.undo, undoPtr{key: key, prevSlot: e.slot, existed: true})
-			} else if !exists {
-				layer.undo = append(layer.undo, undoPtr{key: key})
+		held, inFlat := flat[key]
+		if !again {
+			layer.shardAccts[s] = append(layer.shardAccts[s], a)
+			if inFlat && held.slot != slot {
+				layer.shardUndos[s] = append(layer.shardUndos[s], undoPtr{key: key, prevSlot: held.slot, existed: true})
+			} else if !inFlat {
+				layer.shardUndos[s] = append(layer.shardUndos[s], undoPtr{key: key})
 			}
 		}
 		layer.writes[key] = a
-		// Newest wins. Guard on owner slot so an out-of-order add can never
-		// install an older value over a newer one.
-		if e, exists := w.flat[key]; !exists || slot >= e.slot {
-			w.flat[key] = flatEntry{slot: slot, acct: a}
+		if !inFlat || slot >= held.slot {
+			flat[key] = flatEntry{slot: slot, acct: a}
 		}
 	}
 }
@@ -170,7 +332,7 @@ func (w *WorkingSet) RetainedBytes() uint64 {
 func (w *WorkingSet) Lookup(pubkey [32]byte) (*Account, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if e, ok := w.flat[pubkey]; ok {
+	if e, ok := w.flat[workingSetShardIndex(pubkey)][pubkey]; ok {
 		return e.acct, true
 	}
 	return nil, false
@@ -183,7 +345,7 @@ func (w *WorkingSet) Lookup(pubkey [32]byte) (*Account, bool) {
 func (w *WorkingSet) LookupAt(pubkey [32]byte, maxSlot uint64) (*Account, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	e, ok := w.flat[pubkey]
+	e, ok := w.flat[workingSetShardIndex(pubkey)][pubkey]
 	if !ok {
 		return nil, false // flat is the fold of every held layer
 	}
@@ -306,8 +468,44 @@ func (w *WorkingSet) LookupBatch(pubkeys []solana.PublicKey, out []*Account) {
 	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	for i, pubkey := range pubkeys {
-		if e, ok := w.flat[[32]byte(pubkey)]; ok {
+	workers := min(runtime.GOMAXPROCS(0), len(pubkeys)/lookupBatchChunk)
+	if workers <= 1 {
+		w.lookupRangeLocked(pubkeys, out, 0, len(pubkeys))
+		return
+	}
+	// The flat map is only read here and cannot change while the read lock is
+	// held, and each run of keys writes its own part of out. Goroutines claim
+	// runs as they free up, so one that starts late does less.
+	var claimed atomic.Int64
+	lookupRuns := func() {
+		for {
+			lo := int(claimed.Add(lookupBatchChunk)) - lookupBatchChunk
+			if lo >= len(pubkeys) {
+				return
+			}
+			w.lookupRangeLocked(pubkeys, out, lo, min(lo+lookupBatchChunk, len(pubkeys)))
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for range workers - 1 {
+		go func() {
+			defer wg.Done()
+			lookupRuns()
+		}()
+	}
+	lookupRuns()
+	wg.Wait()
+}
+
+// lookupBatchChunk is the run of keys one goroutine looks up at a time, and
+// the fewest keys worth a goroutine of their own.
+const lookupBatchChunk = 512
+
+func (w *WorkingSet) lookupRangeLocked(pubkeys []solana.PublicKey, out []*Account, lo, hi int) {
+	for i := lo; i < hi; i++ {
+		key := [32]byte(pubkeys[i])
+		if e, ok := w.flat[workingSetShardIndex(key)][key]; ok {
 			out[i] = e.acct
 		}
 	}
@@ -452,18 +650,18 @@ func (w *WorkingSet) PromotePrefix(through uint64) {
 	}
 	w.revision++
 
+	promoted := make([]*slotLayer, 0, len(w.order))
+	surviving := make([]*slotLayer, 0, len(w.order))
 	kept := make([]uint64, 0, len(w.order))
 	for _, slot := range w.order {
+		layer := w.bySlot[slot]
 		if slot > through {
 			kept = append(kept, slot)
+			surviving = append(surviving, layer)
 			continue
 		}
-		for key := range w.bySlot[slot].writes {
-			if e, ok := w.flat[key]; ok && e.slot <= through {
-				delete(w.flat, key) // no surviving held writer -> durable
-			}
-		}
-		w.retainedBytes -= w.bySlot[slot].retainedBytes
+		promoted = append(promoted, layer)
+		w.retainedBytes -= layer.retainedBytes
 		delete(w.bySlot, slot)
 	}
 	w.order = kept
@@ -472,23 +670,62 @@ func (w *WorkingSet) PromotePrefix(through uint64) {
 			delete(w.lastFinal, k)
 		}
 	}
-	// Undo records pointing into the promoted prefix now dangle; surviving
-	// layers' undos are rewritten to "restore = fall through to durable",
-	// which is exactly right: the promoted value IS the durable value.
-	for _, slot := range w.order {
-		layer := w.bySlot[slot]
-		for i := range layer.undo {
-			if layer.undo[i].existed && layer.undo[i].prevSlot <= through {
-				layer.undo[i].existed = false
+
+	pruneShard := func(s int) {
+		flat := w.flat[s]
+		for _, layer := range promoted {
+			for _, a := range layer.shardAccts[s] {
+				key := [32]byte(a.Key)
+				if e, ok := flat[key]; ok && e.slot <= through {
+					delete(flat, key) // no surviving held writer -> durable
+				}
+			}
+		}
+		// Undo records pointing into the promoted prefix now dangle; surviving
+		// layers' undos are rewritten to "restore = fall through to durable",
+		// which is exactly right: the promoted value IS the durable value.
+		for _, layer := range surviving {
+			undos := layer.shardUndos[s]
+			for i := range undos {
+				if undos[i].existed && undos[i].prevSlot <= through {
+					undos[i].existed = false
+				}
 			}
 		}
 	}
+
+	workers := min(workingSetFlatShards, runtime.GOMAXPROCS(0))
+	if len(promoted) < 4 || workers <= 1 {
+		for s := range workingSetFlatShards {
+			pruneShard(s)
+		}
+		return
+	}
+
+	var nextShard atomic.Int32
+	run := func() {
+		for {
+			s := int(nextShard.Add(1)) - 1
+			if s >= workingSetFlatShards {
+				return
+			}
+			pruneShard(s)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for range workers - 1 {
+		go func() {
+			defer wg.Done()
+			run()
+		}()
+	}
+	run()
+	wg.Wait()
 }
 
-// EvictFrom drops the abandoned suffix (held slots >= slot) — the fork-switch
-// unwind. Undo journals apply newest-layer-first, restoring each affected key
-// to its newest surviving value (or removing it so reads fall through to
-// durable). Cost is O(evicted writes).
+// EvictFrom discards held slots >= slot, restoring the flat map to the exact
+// pre-slot state via the undo journal (newest layer first). Fork-switch unwind.
 func (w *WorkingSet) EvictFrom(slot uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -518,23 +755,26 @@ func (w *WorkingSet) EvictFrom(slot uint64) {
 	}
 
 	// Apply undos newest layer first: for keys written in several evicted
-	// layers, the OLDEST layer's undo applies last and wins — restoring the
+	// layers, the OLDEST layer's undo applies last and wins, restoring the
 	// pre-suffix state exactly.
 	for i := len(suffix) - 1; i >= 0; i-- {
 		layer := w.bySlot[suffix[i]]
-		for _, u := range layer.undo {
-			if !u.existed {
-				delete(w.flat, u.key)
-				continue
-			}
-			if prev, held := w.bySlot[u.prevSlot]; held && u.prevSlot < slot {
-				if acct, ok := prev.writes[u.key]; ok {
-					w.flat[u.key] = flatEntry{slot: u.prevSlot, acct: acct}
+		for s := range workingSetFlatShards {
+			flat := w.flat[s]
+			for _, u := range layer.shardUndos[s] {
+				if !u.existed {
+					delete(flat, u.key)
 					continue
 				}
+				if prev, held := w.bySlot[u.prevSlot]; held && u.prevSlot < slot {
+					if acct, ok := prev.writes[u.key]; ok {
+						flat[u.key] = flatEntry{slot: u.prevSlot, acct: acct}
+						continue
+					}
+				}
+				// Previous writer already promoted (or missing): durable owns it.
+				delete(flat, u.key)
 			}
-			// Previous writer already promoted (or missing): durable owns it.
-			delete(w.flat, u.key)
 		}
 	}
 	for _, s := range suffix {
@@ -542,6 +782,28 @@ func (w *WorkingSet) EvictFrom(slot uint64) {
 		delete(w.bySlot, s)
 	}
 	w.order = w.order[:cut]
+}
+
+// releaseFull drops the layer's other references to a version that is now kept
+// as a difference, so its full copy can be freed. The flat entry of its key is
+// owned by a newer layer, which prunes it, so this layer need not list the key.
+// The caller holds w.mu for writing.
+func (layer *slotLayer) releaseFull(full *Account) {
+	layer.unique = nil
+	s := workingSetShardIndex([32]byte(full.Key))
+	accts := layer.shardAccts[s]
+	i := slices.Index(accts, full)
+	if i < 0 && layer.merged {
+		// A second add to the slot replaced the value without changing the list.
+		i = slices.IndexFunc(accts, func(a *Account) bool { return a.Key == full.Key })
+	}
+	if i < 0 {
+		return
+	}
+	last := len(accts) - 1
+	accts[i] = accts[last]
+	accts[last] = nil
+	layer.shardAccts[s] = accts[:last]
 }
 
 // expandLocked turns every compacted version back into a full one.
@@ -559,6 +821,8 @@ func (w *WorkingSet) expandLocked() {
 				continue
 			}
 			layer.writes[k] = a
+			s := workingSetShardIndex(k)
+			layer.shardAccts[s] = append(layer.shardAccts[s], a)
 			cost := RetainedAccountBytes(a)
 			old := compactedBytes(c)
 			layer.retainedBytes += cost - old
@@ -663,6 +927,7 @@ func (w *WorkingSet) CompactThrough(through uint64) int {
 			continue // promoted meanwhile
 		}
 		delete(layer.writes, sw.key)
+		layer.releaseFull(sw.full)
 		if layer.compacted == nil {
 			layer.compacted = make(map[[32]byte]compactedVersion)
 		}
@@ -692,7 +957,7 @@ func (w *WorkingSet) CompactedThrough() uint64 {
 	return w.compactedThrough
 }
 
-// CheckInvariants verifies flat ≡ fold(bySlot in order) — test hook (I6).
+// CheckInvariants verifies flat === fold(bySlot in order) — test hook (I6).
 func (w *WorkingSet) CheckInvariants() error {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -720,11 +985,15 @@ func (w *WorkingSet) CheckInvariants() error {
 	if retainedBytes != w.retainedBytes {
 		return errInvariant("retained bytes", w.retainedBytes, retainedBytes)
 	}
-	if len(want) != len(w.flat) {
-		return errInvariant("flat size", len(w.flat), len(want))
+	flatTotal := 0
+	for s := range workingSetFlatShards {
+		flatTotal += len(w.flat[s])
+	}
+	if len(want) != flatTotal {
+		return errInvariant("flat size", flatTotal, len(want))
 	}
 	for key, e := range want {
-		got, ok := w.flat[key]
+		got, ok := w.flat[workingSetShardIndex(key)][key]
 		if !ok || got.slot != e.slot || got.acct != e.acct {
 			return errInvariant("flat entry", got, e)
 		}

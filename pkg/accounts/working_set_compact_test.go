@@ -210,3 +210,46 @@ func TestCompactionStopsAtDummy(t *testing.T) {
 	require.EqualValues(t, 2, got.Data[3])
 	w.RangeVersions(func(uint64, *Account) {})
 }
+
+// The per-shard account lists hold no reference to a version that is kept as a
+// difference, or its full copy would stay in memory, and they name the version
+// again when a compacted slot is expanded, or promoting it would leave a stale
+// newest-value entry behind.
+func TestCompactionReleasesShardReferences(t *testing.T) {
+	var key [32]byte
+	key[0] = 0x77
+	version := func(slot uint64) *Account {
+		data := make([]byte, 4096)
+		data[0] = byte(slot)
+		return &Account{Key: solana.PublicKey(key), Lamports: slot, Slot: slot, Data: data}
+	}
+	w := NewWorkingSet()
+	for slot := uint64(10); slot <= 13; slot++ {
+		w.Add(slot, []*Account{version(slot)})
+	}
+	require.Equal(t, 2, w.CompactThrough(12))
+	for slot := uint64(10); slot <= 11; slot++ {
+		layer := w.bySlot[slot]
+		require.Empty(t, layer.unique)
+		for s := range layer.shardAccts {
+			require.Empty(t, layer.shardAccts[s])
+			for _, a := range layer.shardAccts[s][:cap(layer.shardAccts[s])] {
+				require.Nil(t, a, "slot %d keeps the full version", slot)
+			}
+		}
+	}
+	require.NoError(t, w.CheckInvariants())
+
+	// An eviction below the compacted range expands it; the newest value is now
+	// the rebuilt one, and promoting it must remove it.
+	w.EvictFrom(12)
+	require.NoError(t, w.CheckInvariants())
+	got, ok := w.Lookup(key)
+	require.True(t, ok)
+	require.EqualValues(t, 11, got.Lamports)
+	w.PromotePrefix(11)
+	require.NoError(t, w.CheckInvariants())
+	_, ok = w.Lookup(key)
+	require.False(t, ok, "a promoted version belongs to the durable store")
+	require.Zero(t, w.RetainedBytes())
+}
