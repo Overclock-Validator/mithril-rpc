@@ -713,7 +713,7 @@ func releaseVMExecScratch(execCtx *ExecutionCtx, sc *vmExecScratch, inputRegions
 	sc.opts.InputOnWrite = nil
 	sc.opts.Cancel = nil
 	sc.opts.Tracer = nil
-	sc.interpreter = sbpf.Interpreter{}
+	sc.interpreter.Release()
 	vmExecPool.Put(sc)
 }
 
@@ -1578,6 +1578,7 @@ func executeLoadedProgram(execCtx *ExecutionCtx, program *sbpf.Program, syscallR
 		InputOnWrite: directMappedInputOnWrite,
 		DisableStackFrameGaps: execCtx.Features.IsActive(features.VirtualAddressSpaceAdjustments) ||
 			!program.SbpfVersion.StackFrameGaps(),
+		EnableFastMemSyscalls: true,
 	}
 	start := time.Now()
 	if execCtx.Speculative {

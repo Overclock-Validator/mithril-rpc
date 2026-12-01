@@ -135,7 +135,7 @@ func (ip *Interpreter) asmLoopProgram(f fastFlags) (*Slot, *[256]uintptr) {
 		return nil, nil
 	}
 	gaps := asmRegionsHaveGaps(&ip.regions)
-	if !gaps && ip.program != nil && len(ip.program.Text) == len(ip.text) &&
+	if !useJitLoop && !gaps && ip.program != nil && len(ip.program.Text) == len(ip.text) &&
 		&ip.program.Text[0] == &ip.text[0] {
 		sr := &ip.regions[VaddrStack>>32]
 		if sr.rlen == StackMax && sr.wlen == StackMax && sr.start == 0 && sr.fullStart == VaddrStack {

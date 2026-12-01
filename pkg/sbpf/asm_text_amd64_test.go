@@ -46,8 +46,10 @@ func TestAsmTextMatchesRunFast(t *testing.T) {
 		for _, budget := range []uint64{1, 2, 3, 5, 10, 15, 25, 100} {
 			runMode := func(asmOn bool) (uint64, uint64, error) {
 				prev := useAsmLoop
+				prevJit := useJitLoop
 				useAsmLoop = asmOn
-				defer func() { useAsmLoop = prev }()
+				useJitLoop = false
+				defer func() { useAsmLoop = prev; useJitLoop = prevJit }()
 				p := mkProgram(text, ver)
 				p.Funcs = map[uint32]int64{0x11111111: 8}
 				p.ResolveCallTargets()
