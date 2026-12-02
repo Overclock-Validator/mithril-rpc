@@ -7,9 +7,9 @@ import (
 )
 
 func TestLoadedTextViews(t *testing.T) {
-	// The copy of the text the assembly loop keeps has a test of its own.
-	defer func(on bool) { useAsmLoop = on }(useAsmLoop)
-	useAsmLoop = false
+	// What the assembly loop and the JIT keep has tests of its own.
+	defer func(asm, jit bool) { useAsmLoop, useJitLoop = asm, jit }(useAsmLoop, useJitLoop)
+	useAsmLoop, useJitLoop = false, false
 	var aligned [4]uint64
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&aligned[0])), 32)
 	for _, tt := range []struct {

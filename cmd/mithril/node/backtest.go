@@ -519,6 +519,10 @@ func backtestSettings(man *shredcap.Manifest) [][2]string {
 	if l := debug.SetMemoryLimit(-1); l != int64(^uint64(0)>>1) {
 		limit = fmt.Sprintf("%d MiB", l>>20)
 	}
+	jit := "off"
+	if sbpf.JitLoopEnabled() {
+		jit = "on"
+	}
 	asm := os.Getenv("MITHRIL_SBPF_ASM_LOOP")
 	if asm == "" {
 		if sbpf.AsmLoopEnabled() {
@@ -535,6 +539,7 @@ func backtestSettings(man *shredcap.Manifest) [][2]string {
 		{"txpar", strconv.Itoa(bt.txpar)},
 		{"phase timers", map[bool]string{true: "on (--phase-timers, as a live node)", false: "off (backtest default)"}[bt.phaseTimers]},
 		{"shred signatures", map[bool]string{true: "checked (--verify-shred-signatures)", false: "not checked (as firedancer-dev backtest)"}[bt.verifySignatures]},
+		{"MITHRIL_SBPF_JIT", jit},
 		{"MITHRIL_SBPF_ASM_LOOP", asm},
 		{"memory limit", limit},
 		{"shred version", strconv.Itoa(int(man.ShredVersion))},

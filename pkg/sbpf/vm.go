@@ -67,6 +67,7 @@ type VMOpts struct {
 	InputDataVaddr uint64 // VM address of instruction data within Input (SIMD-0321)
 	// DisableStackFrameGaps is used by SIMD-0460 virtual address space adjustments.
 	DisableStackFrameGaps bool
+	EnableFastMemSyscalls bool
 
 	// Debug
 	ProgramId   solana.PublicKey
