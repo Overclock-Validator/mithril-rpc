@@ -331,30 +331,33 @@ func FuzzJitRawSlots(f *testing.F) {
 	})
 }
 
-// FuzzJitDeepParity addresses every fuzzing gap in Note 21 item 6:
-//   - Internal OpCall, OpCallx, and real syscalls (including fast mem syscalls)
+// FuzzJitDeepParity addresses every fuzzing gap in Note 21 item 6 & Note 28 item 5:
+//   - Internal OpCall (v0-v3 incl. static v3 calls), landing OpCallx (r5 = helperVA),
+//     non-leaf helper calling leaf helper + syscall
+//   - Real & fast memory syscalls (sol_memcpy_, sol_memset_, sol_memcmp_), plus a
+//     syscall invoking SetInputRegionData mid-execution
 //   - 24 InputRegions (exceeding 16-entry inCache) with COW & growth OnWrite
-//   - Budgets starting from 1, asmChunk in 1..64, and Cancel tokens
+//   - Budgets 1..2048, asmChunk 1..64, pre-run & mid-run Cancel tokens
+//   - Independent selector byte so all 89 opcodes in fuzzStructuredOps are reachable
 //   - Full comparison of return value, CU, error, stack, heap, and every input
 //     region byte, PLUS asserting all-zero pooled stack/heap buffers after Finish().
 func FuzzJitDeepParity(f *testing.F) {
-	f.Add([]byte{0, 1, 1, 0x05, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80})
-	f.Add([]byte{1, 17, 7, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99})
-	f.Add([]byte{2, 63, 15, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03})
-	f.Add([]byte{3, 128, 32, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x00})
+	f.Add([]byte{0, 1, 1, 0x05, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0})
+	f.Add([]byte{1, 17, 7, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb})
+	f.Add([]byte{2, 63, 15, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05})
+	f.Add([]byte{3, 128, 32, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x00, 0x12, 0x34})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		if len(data) < 6 {
+		if len(data) < 7 {
 			return
 		}
 		ver := sbpfver.SbpfVersion{Version: uint32(data[0] % 4)}
-		budget := uint64(data[1]) + 1
-		chunk := uint64(data[2]%64) + 1
-		useCancel := (data[3] & 1) != 0
-		pos := 4
+		budget := (uint64(data[1]) | (uint64(data[2]&0x07) << 8)) + 1 // 1..2048
+		chunk := uint64(data[3]%64) + 1
+		cancelMode := data[4] & 0x03 // 0=none, 1=pre-cancel, 2=mid-run cancel on 2nd syscall
+		enableFastMem := ver.Version == sbpfver.SbpfVersionV0
+		pos := 5
 
-		// Build 24 InputRegions (each 64B initial, 128B reserved, spaced by 256B)
-		// to exceed the 16-entry inCache and exercise COW + growth OnWrite.
 		const numRegions = 24
 		const regStride = 256
 		const regInit = 64
@@ -370,7 +373,6 @@ func FuzzJitDeepParity(f *testing.F) {
 				}
 				backing[i] = buf
 				idx := i
-				// Alternate read-only COW-on-write and already-writable regions.
 				writable := (i % 3) == 0
 				regs[i] = InputRegion{
 					Offset:               uint64(i * regStride),
@@ -383,7 +385,6 @@ func FuzzJitDeepParity(f *testing.F) {
 						if reqLen > regReserved {
 							return errors.New("realloc overflow")
 						}
-						// COW clone + optional growth.
 						newLen := uint64(len(backing[idx]))
 						if reqLen > newLen {
 							newLen = reqLen
@@ -401,30 +402,16 @@ func FuzzJitDeepParity(f *testing.F) {
 			return regs, backing
 		}
 
-		// Two small helper functions at the end of text for OpCall / OpCallx.
-		const scBump uint32 = 0x55667788
-		scBumpFn := SyscallFunc2(func(vm VM, a, b uint64) (uint64, error) {
-			if err := vm.ComputeMeter().Consume(3); err != nil {
-				return 0, err
-			}
-			return a ^ b ^ 0x9e3779b9, nil
-		})
-		reg := SyscallRegistry(func(h uint32) (Syscall, bool) {
-			if h == scBump {
-				return scBumpFn, true
-			}
-			return nil, false
-		})
-
-		text := make([]Slot, 0, 96)
-		// Seed r1 = VaddrInput + (data[3]%24)*regStride, r2 = VaddrHeap, r4 = r10-32
-		r1Off := int32((int(data[3]) % numRegions) * regStride)
+		// Build program body first, then patch helperVA into r5 seed and static v3 calls.
+		text := make([]Slot, 0, 112)
+		r1Off := int32((int(data[4]>>2) % numRegions) * regStride)
 		if ver.Version <= sbpfver.SbpfVersionV1 {
 			text = append(text,
 				makeSlot(OpLddw, 1, 0, 0, r1Off), makeSlot(0, 0, 0, 0, int32(VaddrInput>>32)),
 				makeSlot(OpLddw, 2, 0, 0, 0), makeSlot(0, 0, 0, 0, int32(VaddrHeap>>32)),
 				makeSlot(OpMov64Reg, 4, 10, 0, 0),
 				makeSlot(OpAdd64Imm, 4, 0, 0, -32),
+				makeSlot(OpLddw, 5, 0, 0, 0), makeSlot(0, 0, 0, 0, int32(VaddrProgram>>32)), // patched to helperVA
 			)
 		} else {
 			text = append(text,
@@ -432,13 +419,19 @@ func FuzzJitDeepParity(f *testing.F) {
 				makeSlot(OpMov64Imm, 2, 0, 0, 0), makeSlot(OpHor64Imm, 2, 0, 0, int32(VaddrHeap>>32)),
 				makeSlot(OpMov64Reg, 4, 10, 0, 0),
 				makeSlot(OpAdd64Imm, 4, 0, 0, -32),
+				makeSlot(OpMov64Imm, 5, 0, 0, 0), makeSlot(OpHor64Imm, 5, 0, 0, int32(VaddrProgram>>32)), // patched to helperVA
 			)
 		}
+		r5SeedPC := len(text) - 2
 
-		for pos+4 <= len(data) && len(text) < 64 {
-			b0, b1, b2, b3 := data[pos], data[pos+1], data[pos+2], data[pos+3]
-			pos += 4
-			switch b0 % 10 {
+		const scBump uint32 = 0x55667788
+		const scSetReg uint32 = 0x55667799
+		var v3CallPatches []int
+
+		for pos+5 <= len(data) && len(text) < 76 {
+			sel, b1, b2, b3, b4 := data[pos], data[pos+1], data[pos+2], data[pos+3], data[pos+4]
+			pos += 5
+			switch sel % 12 {
 			case 0: // Switch r1 to another of the 24 input regions
 				off := int32((int(b1) % numRegions) * regStride)
 				if ver.Version <= sbpfver.SbpfVersionV1 {
@@ -446,14 +439,14 @@ func FuzzJitDeepParity(f *testing.F) {
 				} else {
 					text = append(text, makeSlot(OpMov64Imm, 1, 0, 0, off), makeSlot(OpHor64Imm, 1, 0, 0, int32(VaddrInput>>32)))
 				}
-			case 1: // Load/Store on r1 (triggers inCache misses + COW + growth!)
+			case 1: // Load/Store on r1 (inCache misses + COW + growth)
 				off := int16(b1 % 140)
 				if b2&1 == 0 {
 					text = append(text, makeSlot(OpLdxdw, b3%10, 1, off, 0))
 				} else {
 					text = append(text, makeSlot(OpStxdw, 1, b3%10, off, 0))
 				}
-			case 2: // Stack r10 load/store (tests v0 fastStack dirty marking!)
+			case 2: // Stack r10 load/store
 				off := -int16((b1%64)*8 + 8)
 				if b2&1 == 0 {
 					text = append(text, makeSlot(OpLdxdw, b3%10, 10, off, 0))
@@ -467,51 +460,112 @@ func FuzzJitDeepParity(f *testing.F) {
 				} else {
 					text = append(text, makeSlot(OpStxdw, 2, b3%10, off, 0))
 				}
-			case 4: // Syscall
-				if ver.Version <= sbpfver.SbpfVersionV2 {
-					text = append(text, makeSlot(OpCall, 0, 0, 0, int32(scBump)))
+			case 4: // Real syscall (scBump or scSetReg calling SetInputRegionData)
+				h := scBump
+				if b1&1 == 1 {
+					h = scSetReg
 				}
-			case 5: // Internal OpCall (resolved below)
-				if !ver.EnableStaticSyscalls() {
+				text = append(text, makeSlot(OpCall, 0, 0, 0, int32(h)))
+			case 5: // Internal OpCall (both legacy and v3 static calls)
+				if ver.EnableStaticSyscalls() {
+					v3CallPatches = append(v3CallPatches, len(text))
+					text = append(text, makeSlot(OpCall, 0, 1, 0, 0))
+				} else {
 					text = append(text, makeSlot(OpCall, 0, 0, 0, 0x77))
 				}
-			case 6: // OpCallx via r5 pointing to helper PC
-				text = append(text, makeSlot(OpCallx, 0, 0, 0, 5))
-			default:
-				op := fuzzStructuredOps[int(b0)%len(fuzzStructuredOps)]
+			case 6: // OpCallx via r5 (lands on helperPC!)
+				if !ver.EnableStaticSyscalls() {
+					text = append(text, makeSlot(OpCallx, 0, 0, 0, 5))
+				}
+			case 7: // Fast memory syscalls (sol_memcpy_, sol_memset_, sol_memcmp_)
+				var h uint32
+				switch b1 % 3 {
+				case 0:
+					h = jitHashMemcpy
+				case 1:
+					h = jitHashMemset
+				default:
+					h = jitHashMemcmp
+				}
+				n := int32(b2 % 64)
+				text = append(text,
+					makeSlot(OpMov64Imm, 3, 0, 0, n),
+					makeSlot(OpCall, 0, 0, 0, int32(h)),
+				)
+			default: // Independent byte b1 selects across ALL 89 opcodes in fuzzStructuredOps!
+				op := fuzzStructuredOps[int(b1)%len(fuzzStructuredOps)]
 				if op == OpExit || op == OpJa {
 					op = OpAdd64Imm
 				}
-				dst := b1 % 10
-				src := b2 % 10
-				imm := int32(int8(b3))
+				dst := b2 % 10
+				if dst == 5 {
+					dst = 6 // preserve r5=helperVA for OpCallx landing
+				}
+				src := b3 % 10
+				imm := int32(int8(b4))
 				switch op {
 				case OpLsh64Imm, OpRsh64Imm, OpArsh64Imm:
-					imm = int32(b3 & 63)
+					imm = int32(b4 & 63)
 				case OpLsh32Imm, OpRsh32Imm, OpArsh32Imm:
-					imm = int32(b3 & 31)
+					imm = int32(b4 & 31)
 				case OpDiv32Imm, OpDiv64Imm, OpMod32Imm, OpMod64Imm:
 					if imm == 0 {
 						imm = 1
 					}
 				case OpLe, OpBe:
-					imm = 32
+					switch b4 % 3 {
+					case 0:
+						imm = 16
+					case 1:
+						imm = 32
+					default:
+						imm = 64
+					}
 				}
-				text = append(text, makeSlot(op, dst, src, int16(int8(b2))&7, imm))
+				text = append(text, makeSlot(op, dst, src, int16(int8(b3))&7, imm))
 			}
 		}
 		text = append(text, makeSlot(OpExit, 0, 0, 0, 0))
 
-		// Append helper function f1 at helperPC: stores to [r10-8], adds, exits.
+		// Non-leaf helper f1 at helperPC: stores [r10-8], calls leaf f2, invokes syscall, exits.
 		helperPC := int64(len(text))
+		leafPC := helperPC + 5
+		if ver.EnableStaticSyscalls() {
+			text = append(text,
+				makeSlot(OpMov64Imm, 0, 0, 0, 0x5a5a),
+				makeSlot(OpStxdw, 10, 0, -8, 0),
+				makeSlot(OpCall, 0, 1, 0, int32(leafPC-(helperPC+2)-1)),
+				makeSlot(OpCall, 0, 0, 0, int32(scBump)),
+				makeSlot(OpExit, 0, 0, 0, 0),
+			)
+		} else {
+			text = append(text,
+				makeSlot(OpMov64Imm, 0, 0, 0, 0x5a5a),
+				makeSlot(OpStxdw, 10, 0, -8, 0),
+				makeSlot(OpCall, 0, 0, 0, 0x78),
+				makeSlot(OpCall, 0, 0, 0, int32(scBump)),
+				makeSlot(OpExit, 0, 0, 0, 0),
+			)
+		}
+		// Leaf helper f2 at leafPC: writes [r10-16] and returns.
 		text = append(text,
-			makeSlot(OpMov64Imm, 0, 0, 0, 0x5a5a),
-			makeSlot(OpStxdw, 10, 0, -8, 0),
-			makeSlot(OpAdd64Reg, 0, 1, 0, 0),
+			makeSlot(OpMov64Imm, 0, 0, 0, 0x2b2b),
+			makeSlot(OpStxdw, 10, 0, -16, 0),
 			makeSlot(OpExit, 0, 0, 0, 0),
 		)
-		// Set r5 = VaddrProgram + helperPC*8 at pc=0 if we want OpCallx to land cleanly.
-		funcs := map[uint32]int64{0x77: helperPC}
+
+		// Patch r5 = VaddrProgram + helperPC*8 and static v3 calls.
+		helperOff := int32(helperPC * 8)
+		if ver.Version <= sbpfver.SbpfVersionV1 {
+			text[r5SeedPC] = makeSlot(OpLddw, 5, 0, 0, helperOff)
+		} else {
+			text[r5SeedPC] = makeSlot(OpMov64Imm, 5, 0, 0, helperOff)
+		}
+		for _, pc := range v3CallPatches {
+			text[pc] = makeSlot(OpCall, 0, 1, 0, int32(helperPC-int64(pc)-1))
+		}
+
+		funcs := map[uint32]int64{0x77: helperPC, 0x78: leafPC}
 		p := buildTestProgram(ver, text, funcs)
 
 		type runRes struct {
@@ -520,8 +574,6 @@ func FuzzJitDeepParity(f *testing.F) {
 			stack   []byte
 			heap    []byte
 			regions [][]byte
-			dirtyS  uint64
-			dirtyH  uint64
 		}
 
 		runOne := func(useJit bool) runRes {
@@ -534,10 +586,117 @@ func FuzzJitDeepParity(f *testing.F) {
 			regs, backing := makeRegions()
 			cm := cu.NewComputeMeter(budget)
 			var cancel atomic.Bool
-			if useCancel && (data[3]&2) != 0 {
+			if cancelMode == 1 {
 				cancel.Store(true)
 			}
+			var scCount int
 			var ip Interpreter
+			scBumpFn := SyscallFunc2(func(vm VM, a, b uint64) (uint64, error) {
+				scCount++
+				if cancelMode == 2 && scCount >= 2 {
+					cancel.Store(true)
+				}
+				if err := vm.ComputeMeter().Consume(3); err != nil {
+					return 0, err
+				}
+				return a ^ b ^ 0x9e3779b9, nil
+			})
+			scSetRegFn := SyscallFunc1(func(vm VM, r1 uint64) (uint64, error) {
+				if err := vm.ComputeMeter().Consume(5); err != nil {
+					return 0, err
+				}
+				// Replace region 0 backing mid-execution via SetInputRegionData.
+				fresh := make([]byte, regInit)
+				for i := range fresh {
+					fresh[i] = byte(0xA5 ^ i)
+				}
+				backing[0] = fresh
+				ip.SetInputRegionData(VaddrInput, fresh, regInit, true, nil)
+				return r1, nil
+			})
+			scMemcpy := SyscallFunc3(func(vm VM, dst, src, n uint64) (uint64, error) {
+				if err := vm.ComputeMeter().Consume(max(10, n/250)); err != nil {
+					return 0, err
+				}
+				if n == 0 {
+					return 0, nil
+				}
+				if (dst <= src && dst+n > src) || (src <= dst && src+n > dst) {
+					return 0, errors.New("overlapping memcpy")
+				}
+				d, err := vm.Translate(dst, n, true)
+				if err != nil {
+					return 0, err
+				}
+				s, err := vm.Translate(src, n, false)
+				if err != nil {
+					return 0, err
+				}
+				copy(d, s)
+				return 0, nil
+			})
+			scMemset := SyscallFunc3(func(vm VM, dst, c, n uint64) (uint64, error) {
+				if err := vm.ComputeMeter().Consume(max(10, n/250)); err != nil {
+					return 0, err
+				}
+				if n == 0 {
+					return 0, nil
+				}
+				d, err := vm.Translate(dst, n, true)
+				if err != nil {
+					return 0, err
+				}
+				for i := range d {
+					d[i] = byte(c)
+				}
+				return 0, nil
+			})
+			scMemcmp := SyscallFunc4(func(vm VM, a1, a2, n, resPtr uint64) (uint64, error) {
+				if err := vm.ComputeMeter().Consume(max(10, n/250)); err != nil {
+					return 0, err
+				}
+				out, err := vm.Translate(resPtr, 4, true)
+				if err != nil {
+					return 0, err
+				}
+				if n == 0 {
+					binary.LittleEndian.PutUint32(out, 0)
+					return 0, nil
+				}
+				s1, err := vm.Translate(a1, n, false)
+				if err != nil {
+					return 0, err
+				}
+				s2, err := vm.Translate(a2, n, false)
+				if err != nil {
+					return 0, err
+				}
+				var diff int32
+				for i := range s1 {
+					if s1[i] != s2[i] {
+						diff = int32(s1[i]) - int32(s2[i])
+						break
+					}
+				}
+				binary.LittleEndian.PutUint32(out, uint32(diff))
+				return 0, nil
+			})
+			reg := SyscallRegistry(func(h uint32) (Syscall, bool) {
+				switch h {
+				case scBump:
+					return scBumpFn, true
+				case scSetReg:
+					return scSetRegFn, true
+				case jitHashMemcpy:
+					return scMemcpy, true
+				case jitHashMemset:
+					return scMemset, true
+				case jitHashMemcmp:
+					return scMemcmp, true
+				}
+				return nil, false
+			})
+
 			ip.Init(p, &VMOpts{
 				HeapMax:               4096,
 				MaxCU:                 int(budget),
@@ -546,6 +705,7 @@ func FuzzJitDeepParity(f *testing.F) {
 				Syscalls:              reg,
 				SyscallsID:            1,
 				DisableStackFrameGaps: true,
+				EnableFastMemSyscalls: enableFastMem,
 				Cancel:                &cancel,
 			})
 			stackRef := ip.stack.mem
@@ -553,10 +713,7 @@ func FuzzJitDeepParity(f *testing.F) {
 			ret, consumed, err := ip.Run()
 			stackSnap := append([]byte(nil), stackRef[:StackMax]...)
 			heapSnap := append([]byte(nil), heapRef...)
-			dirtyS := ip.regions[VaddrStack>>32].dirty
-			dirtyH := ip.regions[VaddrHeap>>32].dirty
 			ip.Finish()
-			// Assert pooled stack & heap buffers are 100% zeroed after Finish().
 			for i := 0; i < StackMax; i++ {
 				if stackRef[i] != 0 {
 					t.Fatalf("useJit=%v: pooled stack dirty at byte %d: %#x", useJit, i, stackRef[i])
@@ -567,7 +724,7 @@ func FuzzJitDeepParity(f *testing.F) {
 					t.Fatalf("useJit=%v: pooled heap dirty at byte %d: %#x", useJit, i, heapRef[i])
 				}
 			}
-			return runRes{ret: ret, cu: consumed, err: err, stack: stackSnap, heap: heapSnap, regions: backing, dirtyS: dirtyS, dirtyH: dirtyH}
+			return runRes{ret: ret, cu: consumed, err: err, stack: stackSnap, heap: heapSnap, regions: backing}
 		}
 
 		goRes := runOne(false)

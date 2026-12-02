@@ -13,14 +13,12 @@ import (
 )
 
 // useJitLoop routes NoGap amd64 program execution through the pure-Go x86-64
-// JIT compiler (mmap RW -> mprotect RX). Enabled by default on linux/amd64
-// unless MITHRIL_SBPF_JIT=0.
+// JIT compiler. Off by default; set MITHRIL_SBPF_JIT=1 to enable.
 var useJitLoop = os.Getenv("MITHRIL_SBPF_JIT") == "1"
 
 // jitThreshold controls how many invocations a Program serves via the asm
-// interpreter before queueing async background JIT compilation. Default 2
-// avoids compiling one-shot cold programs while compiling hot programs off the
-// critical path (overridable via MITHRIL_SBPF_JIT_THRESHOLD).
+// interpreter before queueing async background JIT compilation. Defaults to 1
+// (overridable via MITHRIL_SBPF_JIT_THRESHOLD).
 var jitThreshold uint32 = func() uint32 {
 	if s := os.Getenv("MITHRIL_SBPF_JIT_THRESHOLD"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n >= 1 {
@@ -91,6 +89,7 @@ const (
 
 const (
 	jitNumHwRegs    = 6
+	jitMaxSlots     = 262144   // cap single-program sBPF text at 256K slots (2 MiB)
 	jitMaxCodeBytes = 16 << 20 // cap single-program native code at 16 MiB
 	jitMaxInMisses  = 65536    // cap cold inMiss stubs per program
 )
@@ -124,7 +123,7 @@ func (p *Program) jitMemoryBytes() uint64 {
 		// Account upfront for pcTable + estimated native code before first compile
 		// so the program cache byte bound sees JIT memory.
 		pcBytes := uint64(len(p.Text)+1) * uint64(unsafe.Sizeof(uintptr(0)))
-		estCode := min(uint64(len(p.Text))*16, uint64(jitMaxCodeBytes))
+		estCode := min(uint64(len(p.Text))*40, uint64(jitMaxCodeBytes))
 		total = pcBytes + estCode
 	}
 	return total
@@ -133,6 +132,7 @@ func (p *Program) jitMemoryBytes() uint64 {
 func munmapJit(mem []byte) {
 	if len(mem) != 0 {
 		_ = syscall.Munmap(mem)
+		globalJitArena.fallbackMmaps.Add(-1)
 	}
 }
 
@@ -1204,8 +1204,11 @@ func compileJit(text []Slot, f fastFlags, jmp32, disableLe bool, fastCalls []int
 
 func (c *jitCompiler) compile(text []Slot, f fastFlags, jmp32, disableLe bool, fastCalls []int32, funcs map[uint32]int64, dynamicStackFrames bool, entry uint64) (*jitCode, error) {
 	n := len(text)
-	if n == 0 || n > 1<<28 {
+	if n == 0 {
 		return nil, nil
+	}
+	if n > jitMaxSlots {
+		return nil, fmt.Errorf("sbpf jit: slot count %d exceeds limit %d", n, jitMaxSlots)
 	}
 
 	// Reuse compiler scratch buffers across compilations to eliminate GC churn.
@@ -1372,6 +1375,15 @@ func (c *jitCompiler) compile(text []Slot, f fastFlags, jmp32, disableLe bool, f
 		idxInBlock := int32(0)
 		prevCanBail := false
 		for pc := start; pc < end; {
+			if c.x.err != nil {
+				return nil, c.x.err
+			}
+			if len(c.x.b) > jitMaxCodeBytes {
+				return nil, fmt.Errorf("sbpf jit: compiled code size %d exceeds limit %d", len(c.x.b), jitMaxCodeBytes)
+			}
+			if len(c.inMisses) > jitMaxInMisses {
+				return nil, fmt.Errorf("sbpf jit: inMiss stub count %d exceeds limit %d", len(c.inMisses), jitMaxInMisses)
+			}
 			refund := cuCount - idxInBlock // CU to refund if this instruction bails BEFORE executing
 			if prevCanBail && pc > start {
 				c.reentries = append(c.reentries, jitReentryStub{
@@ -2694,6 +2706,8 @@ var (
 )
 
 func (c *jitCompiler) shrinkScratch() {
+	c.text = nil
+	c.fastCalls = nil
 	if cap(c.x.b) > 256<<10 {
 		c.x.b = nil
 	}
@@ -2717,6 +2731,24 @@ func (c *jitCompiler) shrinkScratch() {
 	}
 	if cap(c.inMisses) > 4096 {
 		c.inMisses = nil
+	}
+	if cap(c.oobFixups) > 1024 {
+		c.oobFixups = nil
+	}
+	if cap(c.callFixups) > 1024 {
+		c.callFixups = nil
+	}
+	if cap(c.exitFixups) > 1024 {
+		c.exitFixups = nil
+	}
+	if cap(c.memcpyFixups) > 1024 {
+		c.memcpyFixups = nil
+	}
+	if cap(c.memsetFixups) > 1024 {
+		c.memsetFixups = nil
+	}
+	if cap(c.memcmpFixups) > 1024 {
+		c.memcmpFixups = nil
 	}
 }
 

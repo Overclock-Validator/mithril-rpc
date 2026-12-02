@@ -3,6 +3,7 @@
 package sbpf
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,9 +16,12 @@ import (
 // shootdowns while reclaiming both RW (on slab retirement) and RX (once all
 // jitCode objects in a retired slab are garbage collected).
 const (
-	jitSlabSize = 4 << 20
-	jitMaxSlabs = 128 // cap active arena virtual space at 512 MiB; overflow uses per-program mmap
+	jitSlabSize         = 4 << 20
+	jitMaxSlabs         = 128  // cap active arena virtual space at 512 MiB
+	jitMaxFallbackMmaps = 1024 // cap per-program fallback mmaps to protect vm.max_map_count
 )
+
+var errJitMapLimit = errors.New("sbpf jit: fallback mmap limit reached")
 
 const (
 	sysMemfdCreate = 319 // linux/amd64 __NR_memfd_create
@@ -51,10 +55,10 @@ func (s *jitSlab) unmapRX() {
 }
 
 type jitCodeArena struct {
-	mu          sync.Mutex
-	cur         *jitSlab
-	activeSlabs atomic.Int64
-	disabled    bool
+	mu            sync.Mutex
+	cur           *jitSlab
+	activeSlabs   atomic.Int64
+	fallbackMmaps atomic.Int64
 }
 
 var globalJitArena jitCodeArena
@@ -95,60 +99,63 @@ func allocJitCode(code []byte) (base uintptr, slab *jitSlab, ownedMem []byte, er
 	}
 	if codeLen <= jitSlabSize {
 		globalJitArena.mu.Lock()
-		if !globalJitArena.disabled {
-			var s *jitSlab
-			if cand := globalJitArena.cur; cand != nil {
-				aligned := (cand.off + 15) &^ 15
-				if cand.rw != nil && aligned+codeLen <= len(cand.rw) {
-					s = cand
-					s.off = aligned
-				} else {
-					// Retire full slab: drop its writable alias immediately and
-					// reclaim RX once all jitCode references drop to zero.
-					if cand.rw != nil {
-						_ = syscall.Munmap(cand.rw)
-						cand.rw = nil
-					}
-					cand.retired.Store(true)
-					globalJitArena.cur = nil
-					if cand.refs.Load() == 0 {
-						cand.unmapRX()
-					}
+		var s *jitSlab
+		if cand := globalJitArena.cur; cand != nil {
+			aligned := (cand.off + 15) &^ 15
+			if cand.rw != nil && aligned+codeLen <= len(cand.rw) {
+				s = cand
+				s.off = aligned
+			} else {
+				// Retire full slab: drop its writable alias immediately and
+				// reclaim RX once all jitCode references drop to zero.
+				if cand.rw != nil {
+					_ = syscall.Munmap(cand.rw)
+					cand.rw = nil
+				}
+				cand.retired.Store(true)
+				globalJitArena.cur = nil
+				if cand.refs.Load() == 0 {
+					cand.unmapRX()
 				}
 			}
-			if s == nil && globalJitArena.activeSlabs.Load() < jitMaxSlabs {
-				ns, serr := newJitSlab()
-				if serr == nil {
-					globalJitArena.activeSlabs.Add(1)
-					globalJitArena.cur = ns
-					s = ns
-				} else {
-					globalJitArena.disabled = true
-				}
+		}
+		if s == nil && globalJitArena.activeSlabs.Load() < jitMaxSlabs {
+			if ns, serr := newJitSlab(); serr == nil {
+				globalJitArena.activeSlabs.Add(1)
+				globalJitArena.cur = ns
+				s = ns
 			}
-			if s != nil {
-				off := s.off
-				copy(s.rw[off:off+len(code)], code)
-				s.off = off + codeLen
-				s.refs.Add(1)
-				base = uintptr(unsafe.Pointer(&s.rx[off]))
-				globalJitArena.mu.Unlock()
-				return base, s, nil, nil
-			}
+			// Transient newJitSlab failure falls through to capped fallback
+			// without permanently disabling the arena.
+		}
+		if s != nil {
+			off := s.off
+			copy(s.rw[off:off+len(code)], code)
+			s.off = off + codeLen
+			s.refs.Add(1)
+			base = uintptr(unsafe.Pointer(&s.rx[off]))
+			globalJitArena.mu.Unlock()
+			return base, s, nil, nil
 		}
 		globalJitArena.mu.Unlock()
 	}
 
-	// Fallback: per-program W^X mmap (RW -> copy -> mprotect RX).
+	// Fallback: bounded per-program W^X mmap (RW -> copy -> mprotect RX).
+	if globalJitArena.fallbackMmaps.Add(1) > jitMaxFallbackMmaps {
+		globalJitArena.fallbackMmaps.Add(-1)
+		return 0, nil, nil, errJitMapLimit
+	}
 	pageSize := syscall.Getpagesize()
 	allocLen := (codeLen + pageSize - 1) &^ (pageSize - 1)
 	mem, err := syscall.Mmap(-1, 0, allocLen, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS)
 	if err != nil {
+		globalJitArena.fallbackMmaps.Add(-1)
 		return 0, nil, nil, err
 	}
 	copy(mem, code)
 	if err := syscall.Mprotect(mem, syscall.PROT_READ|syscall.PROT_EXEC); err != nil {
 		_ = syscall.Munmap(mem)
+		globalJitArena.fallbackMmaps.Add(-1)
 		return 0, nil, nil, err
 	}
 	return uintptr(unsafe.Pointer(&mem[0])), nil, mem, nil

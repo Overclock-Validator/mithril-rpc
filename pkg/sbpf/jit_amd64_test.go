@@ -5,6 +5,8 @@ package sbpf
 import (
 	"fmt"
 	"math/rand"
+	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -900,6 +902,7 @@ func TestJitUnmarkedStackPagesCleanAfterFinish(t *testing.T) {
 		HeapMax:               4096,
 		ComputeMeter:          &cm0,
 		Syscalls:              reg,
+		SyscallsID:            1,
 		DisableStackFrameGaps: true,
 	})
 	ip0.Finish()
@@ -937,6 +940,7 @@ func TestJitUnmarkedStackPagesCleanAfterFinish(t *testing.T) {
 		HeapMax:               4096,
 		ComputeMeter:          &cm,
 		Syscalls:              reg,
+		SyscallsID:            1,
 		DisableStackFrameGaps: true,
 	})
 	stackBuf := ip.stack.mem
@@ -1005,5 +1009,100 @@ func TestJitMemoryBytesAndCacheHygiene(t *testing.T) {
 	}
 	if ip.inCache[0].base != nil {
 		t.Fatalf("SetInputRegionData left stale base pointer in inCache[0]")
+	}
+}
+
+func TestJitEarlyCompileAbort(t *testing.T) {
+	// 1. Reject upfront on slot count > jitMaxSlots.
+	huge := make([]Slot, jitMaxSlots+1)
+	if _, err := compileJit(huge, fastFlags{}, false, false, nil, nil, false, 0); err == nil {
+		t.Fatalf("expected error for slot count > jitMaxSlots")
+	}
+
+	// 2. Straight-line program with > jitMaxInMisses non-coalesced loads (alternating
+	// base regs so each load emits an inMiss stub) must abort mid-block.
+	nLoads := jitMaxInMisses + 64
+	straight := make([]Slot, nLoads+1)
+	for i := 0; i < nLoads; i++ {
+		base := uint8(1 + (i & 1))
+		straight[i] = makeSlot(OpLdxdw, 0, base, 0, 0)
+	}
+	straight[nLoads] = makeSlot(OpExit, 0, 0, 0, 0)
+	if _, err := compileJit(straight, fastFlags{}, false, false, nil, nil, false, 0); err == nil {
+		t.Fatalf("expected early abort for > jitMaxInMisses straight-line loads")
+	}
+}
+
+func TestJitShrinkScratchReleasesProgram(t *testing.T) {
+	// Compile a large enough program to grow code/block/fixup scratch beyond shrink thresholds.
+	n := 40000
+	text := make([]Slot, n+1)
+	for i := 0; i < n; i++ {
+		if i%32 == 0 {
+			text[i] = makeSlot(OpCall, 0, 0, 0, int32(jitHashMemcpy))
+		} else {
+			text[i] = makeSlot(OpAdd64Imm, 0, 0, 0, 1)
+		}
+	}
+	text[n] = makeSlot(OpExit, 0, 0, 0, 0)
+	var c jitCompiler
+	jc, err := c.compile(text, fastFlags{}, false, false, make([]int32, n+1), nil, false, 0)
+	if err != nil || jc == nil {
+		t.Fatalf("compile failed: jc=%v err=%v", jc, err)
+	}
+	c.shrinkScratch()
+	if c.text != nil || c.fastCalls != nil {
+		t.Fatalf("shrinkScratch retained program slices: text=%v fastCalls=%v", c.text != nil, c.fastCalls != nil)
+	}
+	if c.x.b != nil || c.blockOffs != nil || c.isBlock != nil || c.memcpyFixups != nil {
+		t.Fatalf("shrinkScratch failed to release oversized scratch buffers")
+	}
+}
+
+func TestJitSlabReclaimConcurrent(t *testing.T) {
+	prevJit, prevAsm, prevSync := useJitLoop, useAsmLoop, jitSyncCompile
+	useJitLoop, useAsmLoop, jitSyncCompile = true, false, true
+	defer func() {
+		useJitLoop, useAsmLoop, jitSyncCompile = prevJit, prevAsm, prevSync
+	}()
+
+	// Emit ~80 KiB native code per program so 60 programs span multiple 4 MiB slabs,
+	// executing concurrently while earlier programs are dropped and GCd.
+	n := 3000
+	text := make([]Slot, n+1)
+	for i := 0; i < n; i++ {
+		text[i] = makeSlot(OpAdd64Imm, 0, 0, 0, 1)
+	}
+	text[n] = makeSlot(OpExit, 0, 0, 0, 0)
+
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				p := buildTestProgram(sbpfver.SbpfVersion{Version: sbpfver.SbpfVersionV0}, text, nil)
+				cm := cu.NewComputeMeter(100000)
+				ip := NewInterpreter(p, &VMOpts{
+					HeapMax:               4096,
+					ComputeMeter:          &cm,
+					Syscalls:              noSyscalls,
+					SyscallsID:            1,
+					DisableStackFrameGaps: true,
+				})
+				ret, _, err := ip.Run()
+				ip.Finish()
+				if err != nil || ret != uint64(n) {
+					t.Errorf("concurrent slab run failed: ret=%d err=%v", ret, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	runtime.GC()
+	runtime.GC()
+	if got := globalJitArena.activeSlabs.Load(); got > jitMaxSlabs {
+		t.Fatalf("activeSlabs exceeded cap: %d", got)
 	}
 }
