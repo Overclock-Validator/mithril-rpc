@@ -926,13 +926,14 @@ func (w *WorkingSet) CompactThrough(through uint64) int {
 		return 0 // a fork switch or another compaction ran; try again later
 	}
 	done := 0
+	touched := make(map[*slotLayer]uint16) // per layer, the shards that lost a full version
 	for _, sw := range swaps {
 		layer := w.bySlot[sw.slot]
 		if layer == nil || layer.writes[sw.key] != sw.full {
 			continue // promoted meanwhile
 		}
 		delete(layer.writes, sw.key)
-		layer.forgetFull(sw.key)
+		touched[layer] |= 1 << workingSetShardIndex(sw.key)
 		if layer.compacted == nil {
 			layer.compacted = make(map[[32]byte]compactedVersion)
 		}
@@ -942,6 +943,9 @@ func (w *WorkingSet) CompactThrough(through uint64) int {
 		layer.retainedBytes = layer.retainedBytes - freed + added
 		w.retainedBytes = w.retainedBytes - freed + added
 		done++
+	}
+	for layer, shards := range touched {
+		layer.forgetCompacted(shards)
 	}
 	if w.lastFinal == nil {
 		w.lastFinal = make(map[[32]byte]uint64, len(last))
@@ -955,23 +959,27 @@ func (w *WorkingSet) CompactThrough(through uint64) int {
 	return done
 }
 
-// forgetFull drops the layer's other references to a version it no longer
-// holds in full, so that the version's data can be freed. The key's newest
-// version is always held in full by a later layer, whose own entry prunes the
-// flat map when that layer is promoted.
-func (l *slotLayer) forgetFull(key [32]byte) {
+// forgetCompacted drops the layer's other references to the versions it now
+// holds as differences, so that their data can be freed. shards has a bit for
+// every flat shard that lost a version; each such list is filtered once. A
+// compacted key's newest version is always held in full by a later layer,
+// whose own entry prunes the flat map when that layer is promoted.
+func (l *slotLayer) forgetCompacted(shards uint16) {
 	l.unique = nil
 	l.merged = true // promotion reads this layer from writes, not unique
-	shard := workingSetShardIndex(key)
-	accts := l.shardAccts[shard]
-	for i, a := range accts {
-		if [32]byte(a.Key) == key {
-			last := len(accts) - 1
-			accts[i] = accts[last]
-			accts[last] = nil
-			l.shardAccts[shard] = accts[:last]
-			return
+	for shard := range workingSetFlatShards {
+		if shards&(1<<shard) == 0 {
+			continue
 		}
+		accts := l.shardAccts[shard]
+		kept := accts[:0]
+		for _, a := range accts {
+			if _, compacted := l.compacted[[32]byte(a.Key)]; !compacted {
+				kept = append(kept, a)
+			}
+		}
+		clear(accts[len(kept):])
+		l.shardAccts[shard] = kept
 	}
 }
 
