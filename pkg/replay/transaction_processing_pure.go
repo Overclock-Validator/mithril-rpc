@@ -374,6 +374,7 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	execCtx.TransactionContext.AllInstructions = instrs
 	execCtx.TransactionContext.Signature = tx.Signatures[0]
 	execCtx.TransactionContext.BorrowedAccountArena = input.Arena
+	execCtx.TransactionContext.Accounts.NoPooledBuffers = input.IsSimulation
 	execCtx.Speculative = input.Speculative || input.IsSimulation
 	if input.Speculative {
 		execCtx.SpeculativeCancel = input.SpeculativeCancel

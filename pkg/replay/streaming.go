@@ -617,6 +617,9 @@ func (s *streamingExecutor) openStream(header *turbine.StreamBatch) {
 			cur.waitEnteredAt = mark.waitEnteredAt
 		}
 	}
+	if cur.exec != nil {
+		cur.exec.streamPrehash = newStreamingPrehash(cur.exec.slotCtx)
+	}
 	s.current = cur
 	if d.onOpen != nil {
 		d.onOpen(header.Slot)
@@ -795,6 +798,9 @@ func (s *streamingExecutor) executeGroup(group []*turbine.StreamBatch) error {
 	}
 	cur.origin = append(cur.origin, txs...)
 	cur.groups = append(cur.groups, streamingGroup{readyAt: readyAt, joinedAt: joinedAt, startedAt: started, finishedAt: time.Now(), batches: len(group), transactions: len(txs)})
+	if !cur.completed && cur.exec != nil && cur.exec.streamPrehash != nil {
+		cur.exec.streamPrehash.onGroupComplete()
+	}
 	return nil
 }
 

@@ -210,3 +210,96 @@ func TestCompactionStopsAtDummy(t *testing.T) {
 	require.EqualValues(t, 2, got.Data[3])
 	w.RangeVersions(func(uint64, *Account) {})
 }
+
+// Compaction and the sharded flat map together: a version kept as a
+// difference leaves no full copy reachable from its layer, promotion still
+// hands every version over, and the promoted prefix leaves the flat map.
+func TestWorkingSetCompactionWithShardedLayers(t *testing.T) {
+	const keys = 4 * workingSetParallelMinKeys // enough for the parallel shard paths
+	w := NewWorkingSet()
+	version := func(i int, slot uint64) *Account {
+		var k [32]byte
+		k[0], k[1], k[2] = byte(i*37), byte(i), byte(i>>8)
+		data := make([]byte, 600)
+		data[0], data[1] = byte(slot), byte(i)
+		return &Account{Key: solana.PublicKey(k), Lamports: slot, Slot: slot, Data: data}
+	}
+	want := map[uint64]map[[32]byte]uint64{}
+	for slot := uint64(10); slot <= 13; slot++ {
+		delta := make([]*Account, 0, keys)
+		want[slot] = map[[32]byte]uint64{}
+		for i := 0; i < keys; i++ {
+			if slot == 12 && i%2 == 0 {
+				continue // some keys skip a slot
+			}
+			a := version(i, slot)
+			delta = append(delta, a)
+			want[slot][[32]byte(a.Key)] = slot
+		}
+		w.Add(slot, delta)
+	}
+	require.NoError(t, w.CheckInvariants())
+	require.Positive(t, w.CompactThrough(12))
+	require.NoError(t, w.CheckInvariants())
+
+	// No layer keeps a full copy of a version it holds as a difference.
+	for _, slot := range w.order {
+		layer := w.bySlot[slot]
+		for s := range layer.shardAccts {
+			for _, a := range layer.shardAccts[s] {
+				_, compacted := layer.compacted[[32]byte(a.Key)]
+				require.False(t, compacted, "slot %d", slot)
+				require.Same(t, layer.writes[[32]byte(a.Key)], a)
+			}
+		}
+		if len(layer.compacted) > 0 {
+			require.Nil(t, layer.unique)
+		}
+	}
+
+	// Promotion hands over every version of the prefix, rebuilt where needed.
+	got := map[uint64]map[[32]byte]uint64{}
+	ResolveVersions(w.PromotionPrefix(12), func(slot uint64, a *Account) {
+		if got[slot] == nil {
+			got[slot] = map[[32]byte]uint64{}
+		}
+		require.EqualValues(t, slot, a.Data[0])
+		got[slot][[32]byte(a.Key)] = a.Lamports
+	})
+	for slot := uint64(10); slot <= 12; slot++ {
+		require.Equal(t, want[slot], got[slot], "slot %d", slot)
+	}
+
+	w.PromotePrefix(12)
+	require.NoError(t, w.CheckInvariants())
+	for k := range want[13] {
+		a, ok := w.Lookup(k)
+		require.True(t, ok)
+		require.EqualValues(t, 13, a.Lamports)
+	}
+	w.PromotePrefix(13)
+	require.NoError(t, w.CheckInvariants())
+	for s := range w.flat {
+		require.Empty(t, w.flat[s])
+	}
+}
+
+// An eviction into the compacted range restores full versions, and the
+// restored layers prune the flat map when they are promoted.
+func TestWorkingSetExpandKeepsShardLists(t *testing.T) {
+	w := NewWorkingSet()
+	k := solana.PublicKey{0xf0, 1}
+	for slot := uint64(10); slot <= 12; slot++ {
+		w.Add(slot, []*Account{{Key: k, Lamports: slot, Slot: slot, Data: make([]byte, 600)}})
+	}
+	require.Equal(t, 2, w.CompactThrough(12))
+	w.EvictFrom(12)
+	require.NoError(t, w.CheckInvariants())
+	a, ok := w.Lookup([32]byte(k))
+	require.True(t, ok)
+	require.EqualValues(t, 11, a.Lamports)
+	w.PromotePrefix(11)
+	require.NoError(t, w.CheckInvariants())
+	_, ok = w.Lookup([32]byte(k))
+	require.False(t, ok)
+}
