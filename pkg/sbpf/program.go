@@ -35,6 +35,12 @@ type Program struct {
 	// amd64 execution, indexed by [dynamicStackFrames][hasFastCalls].
 	asmOnce  [2][2]sync.Once
 	asmSlots [2][2][]Slot
+
+	// jitCode/jitState cache native x86-64 JIT code compiled asynchronously
+	// off the critical path, indexed by [dynamicStackFrames][hasFastCalls].
+	jitCode  [2][2]atomic.Pointer[jitCode]
+	jitState [2][2]atomic.Uint32
+	jitCalls atomic.Uint32
 }
 
 // callChecks holds answers for several registries, newest first: banks with
@@ -198,6 +204,7 @@ func (p *Program) MemoryBytes() uint64 {
 	if useAsmLoop && asmLoopAvailable() && len(p.Text) > 0 {
 		total += uint64(len(p.Text)+1) * SlotSize
 	}
+	total += p.jitMemoryBytes()
 	return total
 }
 

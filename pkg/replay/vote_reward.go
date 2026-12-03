@@ -415,7 +415,10 @@ func applyVoteAccountUpdates(slotCtx *sealevel.SlotCtx, u *voteAccountUpdate) (u
 	var voteAccountsUpdated int
 	var leaderUpdatedInUnion bool
 
+	// A private replay leaves the vote hash cache to the node's own replay:
+	// storing its versions there would replace the entries the next block reads.
 	fuseLtHash := slotCtx.Replay &&
+		!slotCtx.PrivateReplay &&
 		voteFusedLtHashMode != voteLtHashModeOff &&
 		u.versions != nil &&
 		slotCtx.Features != nil &&

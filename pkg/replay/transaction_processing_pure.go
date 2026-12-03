@@ -374,12 +374,12 @@ func loadAndExecuteTransaction(input LoadAndExecuteTransactionInput, prepared *P
 	execCtx.TransactionContext.AllInstructions = instrs
 	execCtx.TransactionContext.Signature = tx.Signatures[0]
 	execCtx.TransactionContext.BorrowedAccountArena = input.Arena
-	execCtx.TransactionContext.Accounts.NoPooledBuffers = input.IsSimulation
 	execCtx.Speculative = input.Speculative || input.IsSimulation
 	if input.Speculative {
 		execCtx.SpeculativeCancel = input.SpeculativeCancel
 	}
 	execCtx.PrivateParameters = input.PrivateParameters || input.IsSimulation
+	execCtx.TransactionContext.Accounts.NoPooledBuffers = slotCtx.PrivateReplay || input.IsSimulation
 	execCtx.PrivatePrograms = input.PrivatePrograms
 	execCtx.SkipTimingMetrics = input.SkipTimingMetrics
 	execCtx.TimingRecorder = input.TimingRecorder

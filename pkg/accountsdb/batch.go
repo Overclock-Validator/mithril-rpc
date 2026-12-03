@@ -188,24 +188,10 @@ func (db *AccountsDb) getAccountsBatchWithBudget(ctx context.Context, slot uint6
 	phaseStart = time.Now()
 	cacheEpoch = db.readCacheEpoch
 	admission = db.commonAdmission
-	cold := db.probeBatchCachesLocked(ctx, pks, out, &stats)
-	if budget != nil {
-		// Charge the data of every account the caches answered. cold holds the
-		// other indexes in ascending order.
-		next := 0
-		for i, acct := range out {
-			if next < len(cold) && cold[next] == i {
-				next++
-				continue
-			}
-			if acct == nil {
-				continue
-			}
-			if err := budget.reserve(uint64(len(acct.Data))); err != nil {
-				db.readCacheEpochMu.RUnlock()
-				return nil, stats, err
-			}
-		}
+	cold, err := db.probeBatchCachesLocked(ctx, pks, out, &stats, budget)
+	if err != nil {
+		db.readCacheEpochMu.RUnlock()
+		return nil, stats, err
 	}
 	stats.CacheLookupNanoseconds = uint64(time.Since(phaseStart).Nanoseconds())
 	if len(cold) > 0 && db.Index != nil {
@@ -431,12 +417,15 @@ const batchCacheProbeChunk = 64
 // are probed by several goroutines, which claim runs of keys as they free up:
 // the probes only read state that is fixed while readCacheEpochMu is held,
 // which the caller holds (for reading or writing) until this returns.
-func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.PublicKey, out []*accounts.Account, stats *BatchReadStats) []int {
+func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.PublicKey, out []*accounts.Account, stats *BatchReadStats, budget *accountDataBudget) ([]int, error) {
 	cold := make([]int, 0, len(pks))
 	workers := batchCacheProbeWorkers(ctx, len(pks))
+	if budget != nil {
+		workers = 1 // an RPC read, refused at the first value over its budget
+	}
 	if workers <= 1 {
-		db.probeBatchCacheRangeLocked(pks, out, 0, len(pks), &cold, stats)
-		return cold
+		err := db.probeBatchCacheRangeLocked(pks, out, 0, len(pks), &cold, stats, budget)
+		return cold, err
 	}
 	// Run k covers keys [k*chunk, (k+1)*chunk) and collects its cold indexes in
 	// that same stretch of cold's backing array, so runs never overlap.
@@ -454,7 +443,7 @@ func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.P
 			lo := run * batchCacheProbeChunk
 			hi := min(lo+batchCacheProbeChunk, len(pks))
 			part := backing[lo:lo:hi]
-			db.probeBatchCacheRangeLocked(pks, out, lo, hi, &part, &workerStats[worker])
+			_ = db.probeBatchCacheRangeLocked(pks, out, lo, hi, &part, &workerStats[worker], nil)
 			runCold[run] = len(part)
 		}
 	}
@@ -480,7 +469,7 @@ func (db *AccountsDb) probeBatchCachesLocked(ctx context.Context, pks []solana.P
 		stats.NegativeCacheHits += workerStats[i].NegativeCacheHits
 		stats.PlaceholderObjects += workerStats[i].PlaceholderObjects
 	}
-	return cold
+	return cold, nil
 }
 
 func batchCacheProbeWorkers(ctx context.Context, keyCount int) int {
@@ -492,10 +481,15 @@ func batchCacheProbeWorkers(ctx context.Context, keyCount int) int {
 
 // probeBatchCacheRangeLocked probes keys [lo, hi). It writes only out[lo:hi],
 // *cold and *stats, so disjoint ranges may run concurrently.
-func (db *AccountsDb) probeBatchCacheRangeLocked(pks []solana.PublicKey, out []*accounts.Account, lo, hi int, cold *[]int, stats *BatchReadStats) {
+func (db *AccountsDb) probeBatchCacheRangeLocked(pks []solana.PublicKey, out []*accounts.Account, lo, hi int, cold *[]int, stats *BatchReadStats, budget *accountDataBudget) error {
 	for i := lo; i < hi; i++ {
 		pk := pks[i]
 		if acct, ok, pending := db.getCachedAccountLocked(pk); ok {
+			if acct != nil {
+				if err := budget.reserve(uint64(len(acct.Data))); err != nil {
+					return err
+				}
+			}
 			if pending {
 				stats.PendingFoldHits++
 			} else {
@@ -515,6 +509,7 @@ func (db *AccountsDb) probeBatchCacheRangeLocked(pks []solana.PublicKey, out []*
 		}
 		*cold = append(*cold, i)
 	}
+	return nil
 }
 
 func resolveBatchAccountLocations(
