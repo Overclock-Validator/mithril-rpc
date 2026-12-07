@@ -8,6 +8,10 @@ import (
 // MaxBlocksRange is the maximum difference between inclusive range endpoints.
 const MaxBlocksRange = 500_000
 
+// blocksChunkSlots is how many slots Blocks reads under one hold of the read
+// lock.
+const blocksChunkSlots = 4096
+
 // Blocks returns produced slots only when every slot has retained, rooted
 // coverage. On ErrNotAvailable, unavailable is the first unknown slot, or start
 // when the expected root changed. It does not certify transaction payloads.
@@ -21,26 +25,24 @@ func (s *Store) Blocks(ctx context.Context, start, end, rooted uint64) (slots []
 	if end-start > MaxBlocksRange {
 		return nil, start, fmt.Errorf("slot range exceeds %d", MaxBlocksRange)
 	}
-	// ponytail: at most 500001 map probes under one read lock; replace with an
-	// ordered index only if measured range traffic delays summary publication.
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.rooted.Load() != rooted || end > rooted {
-		return nil, start, ErrNotAvailable
-	}
+	// The read lock is taken per chunk so that a long range does not hold
+	// RecordBlock, which runs in the replay loop, behind it. Records at or below
+	// a root change only when the root changes (setRooted stores the new root
+	// before it takes mu), so checking the root under each chunk's lock keeps
+	// the answer to one root.
 	slots = make([]uint64, 0)
-	for slot := start; ; slot++ {
-		if err := ctx.Err(); err != nil {
-			return nil, slot, err
+	for from := start; ; from += blocksChunkSlots {
+		var r chunkResult
+		slots, r = s.blocksChunk(ctx, slots, from, end, rooted)
+		switch {
+		case r.err != nil:
+			return nil, r.at, r.err
+		case r.rootChanged:
+			return nil, start, ErrNotAvailable
+		case r.missing:
+			return nil, r.at, ErrNotAvailable
 		}
-		record, ok := s.persisted[slot]
-		if !ok || s.sourceBatch[slot] > rooted {
-			return nil, slot, ErrNotAvailable
-		}
-		if !record.Skipped {
-			slots = append(slots, slot)
-		}
-		if slot == end {
+		if r.done {
 			break
 		}
 	}
@@ -50,4 +52,39 @@ func (s *Store) Blocks(ctx context.Context, start, end, rooted uint64) (slots []
 		return nil, start, ErrNotAvailable
 	}
 	return slots, 0, nil
+}
+
+type chunkResult struct {
+	done        bool   // end was reached
+	missing     bool   // at has no rooted coverage
+	rootChanged bool   // the store's root is no longer the expected one
+	err         error  // ctx ended at at
+	at          uint64 // the slot missing or err refers to
+}
+
+// blocksChunk appends the produced slots of [from, min(end, from+chunk-1)]
+// under one read lock.
+func (s *Store) blocksChunk(ctx context.Context, slots []uint64, from, end, rooted uint64) ([]uint64, chunkResult) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.rooted.Load() != rooted || end > rooted {
+		return slots, chunkResult{rootChanged: true}
+	}
+	for n := uint64(0); n < blocksChunkSlots; n++ {
+		slot := from + n
+		if err := ctx.Err(); err != nil {
+			return slots, chunkResult{err: err, at: slot}
+		}
+		record, ok := s.persisted[slot]
+		if !ok || s.sourceBatch[slot] > rooted {
+			return slots, chunkResult{missing: true, at: slot}
+		}
+		if !record.Skipped {
+			slots = append(slots, slot)
+		}
+		if slot == end {
+			return slots, chunkResult{done: true}
+		}
+	}
+	return slots, chunkResult{}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"time"
 
 	b "github.com/Overclock-Validator/mithril/pkg/block"
 	"github.com/stretchr/testify/require"
@@ -149,4 +150,52 @@ func TestBlocksRangeBoundaries(t *testing.T) {
 	_, _, err = store.Blocks(t.Context(), 0, MaxBlocksRange+1, math.MaxUint64)
 	require.ErrorContains(t, err, "slot range exceeds")
 	require.NotErrorIs(t, err, ErrNotAvailable)
+}
+
+// A long range must not hold RecordBlock, which runs in the replay loop,
+// behind its read lock for the whole scan.
+func TestBlocksLetsWritersInBetweenChunks(t *testing.T) {
+	store, err := Open(t.TempDir(), math.MaxUint64)
+	require.NoError(t, err)
+	const last = 3*blocksChunkSlots + 10
+	for slot := uint64(0); slot <= last; slot++ {
+		store.persisted[slot] = Record{Slot: slot, Skipped: slot%3 == 0}
+		store.sourceBatch[slot] = last
+	}
+	store.rooted.Store(last)
+	recorded := make(chan struct{})
+	ctx := &rangeContext{Context: t.Context(), at: 10}
+	ctx.action = func() {
+		go func() {
+			require.NoError(t, store.RecordBlock(&b.Block{Slot: last + 1}))
+			close(recorded)
+		}()
+	}
+	checked := false
+	next := &rangeContext{Context: ctx, at: 2 * blocksChunkSlots}
+	next.action = func() {
+		select {
+		case <-recorded:
+		case <-time.After(5 * time.Second):
+			t.Error("RecordBlock still waits on the range's read lock")
+		}
+		checked = true
+	}
+	got, _, err := store.Blocks(next, 0, last, last)
+	require.NoError(t, err)
+	require.True(t, checked)
+	want := make([]uint64, 0)
+	for slot := uint64(0); slot <= last; slot++ {
+		if slot%3 != 0 {
+			want = append(want, slot)
+		}
+	}
+	require.Equal(t, want, got)
+
+	// The first missing slot is reported from a later chunk too.
+	delete(store.persisted, 2*blocksChunkSlots+5)
+	got, unknown, err := store.Blocks(t.Context(), 1, last, last)
+	require.ErrorIs(t, err, ErrNotAvailable)
+	require.Equal(t, uint64(2*blocksChunkSlots+5), unknown)
+	require.Nil(t, got)
 }
