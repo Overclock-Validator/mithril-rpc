@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebAssembly check</title>
+<meta name="claude:search" content="A one-screen diagnostic that checks whether this page can run WebAssembly, including a Go program compiled to WebAssembly, on the main thread and in a Web Worker, and times a hashing loop. Rows turn green or red as each check finishes.">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0d1416);--ink:light-dark(#14161a,#e6eef0);--mute:light-dark(#5b6670,#93a3a8);--ok:light-dark(#0b6b3a,#5fd39a);--bad:light-dark(#b42318,#ff8a80);--rule:light-dark(#dfe5e8,#24323a);--teal:light-dark(#0b5d63,#5ec4cc)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip;padding:32px max(16px,env(safe-area-inset-left)) 48px max(16px,env(safe-area-inset-right))}
+main{max-width:760px;margin:0 auto}
+h1{font-size:34px;line-height:1.05;margin:0 0 8px;color:var(--teal)}
+p{margin:0 0 20px;color:var(--mute)}
+ol{list-style:none;padding:0;margin:0;border-top:1px solid var(--rule)}
+li{display:grid;grid-template-columns:28px minmax(0,1fr);gap:4px 12px;padding:14px 0;border-bottom:1px solid var(--rule)}
+li b{font-weight:600}li small{grid-column:2;color:var(--mute);font-size:14px;overflow-wrap:anywhere}
+.s{width:22px;height:22px;border-radius:50%;background:var(--rule);margin-top:2px}
+.ok .s{background:var(--ok)}.bad .s{background:var(--bad)}
+#ref{margin-top:20px;font-size:14px}
+</style></head><body><main>
+<h1>Can this page run WebAssembly?</h1>
+<p>Each row runs on load. Green means it worked here; red shows the error.</p>
+<ol id="list"></ol>
+<p id="ref">Reference for the timing rows: the same loop (2,000,000 SHA-256 hashes of 32 bytes, pure Go) took about 483 ms natively on an Apple-silicon Mac.</p>
+</main>
+<script>__EXEC__</script>
+<script>
+{
+const rows=[["api","WebAssembly object present"],["tiny","Instantiate a hand-written 41-byte module"],["go","Run a Go program compiled to WebAssembly (main thread)"],["worker","Run the same Go program in a Web Worker from a blob URL"],["csp","Content security policy violations seen"]];
+const list=document.getElementById('list');
+list.innerHTML=rows.map(([id,t])=>`<li id="r-${id}"><span class="s"></span><b>${t}</b><small>running…</small></li>`).join('');
+const set=(id,ok,msg)=>{const li=document.getElementById('r-'+id);li.className=ok?'ok':'bad';li.querySelector('small').textContent=msg};
+const csp=[];
+document.addEventListener('securitypolicyviolation',e=>{csp.push(e.violatedDirective+' blocked '+(e.blockedURI||'inline'));set('csp',false,csp.join('; '))});
+const B64="__WASM__";
+const bytes=()=>Uint8Array.from(atob(B64),c=>c.charCodeAt(0));
+const tiny=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11]);
+async function run(){
+  if(typeof WebAssembly!=='object'){set('api',false,'WebAssembly is undefined');return}
+  set('api',true,'present');
+  try{const {instance}=await WebAssembly.instantiate(tiny);set('tiny',true,'add(2, 3) = '+instance.exports.add(2,3))}catch(e){set('tiny',false,String(e))}
+  try{
+    const go=new Go();const t0=performance.now();
+    const done=new Promise(r=>{window.goDone=(sum,ms)=>r([sum,ms])});
+    const {instance}=await WebAssembly.instantiate(bytes(),go.importObject);
+    const t1=performance.now();go.run(instance);
+    const [sum,ms]=await done;
+    set('go',true,`hash loop ${ms.toFixed(0)} ms (result ${sum}); compile ${(t1-t0).toFixed(0)} ms`);
+  }catch(e){set('go',false,String(e))}
+  try{
+    const src=document.scripts[0].textContent+`\nself.goDone=(s,ms)=>postMessage({s,ms});onmessage=async e=>{try{const go=new Go();const {instance}=await WebAssembly.instantiate(e.data,go.importObject);go.run(instance)}catch(err){postMessage({err:String(err)})}};`;
+    const w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+    const r=await new Promise((res,rej)=>{w.onmessage=e=>res(e.data);w.onerror=e=>rej(e.message||'worker error');setTimeout(()=>rej('no answer in 30 s'),30000);w.postMessage(bytes())});
+    if(r.err)set('worker',false,r.err);else set('worker',true,`hash loop ${r.ms.toFixed(0)} ms (result ${r.s})`);
+  }catch(e){set('worker',false,String(e))}
+  if(!csp.length)set('csp',true,'none');
+}
+run();
+}
+</script>
+</body></html>
